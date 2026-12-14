@@ -37,7 +37,7 @@ VS2013 の x86 開発者コマンドプロンプトで `src/` に移動し、次
 nmake /nologo package
 ```
 
-リポジトリの `out/` に、`axtxt-X.X.X.X-x86.zip` という名前で出力します。ファイル名のバージョンは SPI から取得します。ZIP には `axtxt.spi`、[既定の `axtxt.ini`](../src/axtxt.ini)、[配布用説明書](axtxt.txt)、`LICENSE`、`MD4C-LICENSE.md` を入れます。
+リポジトリの `out/` に、`axtxt-X.X.X-x86.zip` という名前で出力します。ファイル名には SPI のバージョンの先頭3項目を使います。ZIP には `axtxt.spi`、[既定の `axtxt.ini`](../src/axtxt.ini)、[配布用説明書](axtxt.txt)、`LICENSE`、`MD4C-LICENSE.md` を入れます。
 
 ## 自動テスト
 

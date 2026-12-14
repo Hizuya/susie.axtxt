@@ -70,7 +70,8 @@ test: all
 package: $(PLUGIN) $(MD4C_LICENSE) axtxt.ini ..\docs\axtxt.txt ..\LICENSE
 	@powershell.exe -NoProfile -NonInteractive -Command " \
 	    $$ErrorActionPreference = 'Stop'; \
-	    $$version = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath '$(PLUGIN)').Path).FileVersion; \
+	    $$fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath '$(PLUGIN)').Path); \
+	    $$version = '{0}.{1}.{2}' -f $$fileVersion.FileMajorPart, $$fileVersion.FileMinorPart, $$fileVersion.FileBuildPart; \
 	    $$output = New-Item -ItemType Directory -Path '$(DISTDIR)' -Force; \
 	    $$zip = Join-Path $$output.FullName ('axtxt-' + $$version + '-x86.zip'); \
 	    $$temporaryZip = Join-Path $$output.FullName ([Guid]::NewGuid().ToString() + '.zip'); \
