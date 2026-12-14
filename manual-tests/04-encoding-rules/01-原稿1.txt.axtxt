@@ -1,0 +1,3 @@
+; ファイル別 INI。文字コードはフォルダー INI から取得します。
+[Document]
+FontWeight=700

@@ -1,0 +1,26 @@
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "includePath": [
+                "${workspaceFolder}/src",
+                "${env:ProgramFiles(x86)}/Microsoft Visual Studio 12.0/VC/include",
+                "${env:ProgramFiles(x86)}/Microsoft Visual Studio 12.0/VC/atlmfc/include",
+                "${env:ProgramFiles(x86)}/Windows Kits/8.1/Include/shared",
+                "${env:ProgramFiles(x86)}/Windows Kits/8.1/Include/um"
+            ],
+            "defines": [
+                "WIN32",
+                "_WIN32",
+                "_DEBUG",
+                "UNICODE",
+                "_UNICODE"
+            ],
+            "cppStandard": "c++17",
+            "windowsSdkVersion": "8.1",
+            "compilerPath": "${env:ProgramFiles(x86)}/Microsoft Visual Studio 12.0/VC/bin/cl.exe",
+            "intelliSenseMode": "windows-msvc-x86"
+        }
+    ],
+    "version": 4
+}

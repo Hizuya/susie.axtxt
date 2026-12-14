@@ -1,0 +1,22 @@
+# VS2013 で扱うテキストファイルの作業ツリーは CRLF に揃える。
+/src/*.cpp text eol=crlf
+/src/*.h text eol=crlf
+/src/*.def text eol=crlf
+/src/*.ini text eol=crlf
+/src/Makefile text eol=crlf
+/src/preview-rashomon.txt text eol=crlf
+/tests/*.cpp text eol=crlf
+/tests/*.ps1 text eol=crlf
+/tests/Makefile text eol=crlf
+
+# リソーススクリプトの UTF-16LE BOM と改行はバイト単位で保持する。
+/src/axtxt.rc -text
+
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
+/.vscode/*.json text eol=lf
+
+# 手動テストの入力は文字コードと改行を含め、そのまま保持する。
+/manual-tests/** -text
+/manual-tests/README.md text eol=crlf
+/manual-tests/08-page-numbers/README.md text eol=crlf

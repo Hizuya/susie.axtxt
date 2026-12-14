@@ -1,0 +1,18 @@
+[Document]
+Encoding=UTF-8
+FontFamily=Yu Gothic, Meiryo
+FontSize=24
+FontWeight=400
+LineSpacing=8
+TextColor=#000000
+BackgroundColor=#FFFFFF
+Width=960
+Height=720
+MarginLeft=48
+MarginTop=48
+MarginRight=48
+MarginBottom=48
+PageNumberPosition=BottomLeft
+PageNumberFormat={page} / {pages}
+PageNumberFontSize=16
+PageNumberMargin=12

@@ -1,0 +1,12 @@
+{
+    "[cpp][c][powershell]": {
+        "files.encoding": "utf8bom",
+        "files.eol": "\r\n"
+    },
+    "[makefile]": {
+        "files.encoding": "shiftjis",
+        "files.eol": "\r\n",
+        "editor.detectIndentation": false,
+        "editor.insertSpaces": false
+    }
+}

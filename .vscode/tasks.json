@@ -1,0 +1,35 @@
+{
+    "version": "2.0.0",
+    "options": {
+        "cwd": "${workspaceFolder}\\src",
+        "env": {
+            "AXTXT_VCVARSALL": "${env:ProgramFiles(x86)}\\Microsoft Visual Studio 12.0\\VC\\vcvarsall.bat"
+        },
+        "shell": {
+            "executable": "${env:ComSpec}",
+            "args": [
+                "/d",
+                "/c"
+            ]
+        }
+    },
+    "tasks": [
+        {
+            "label": "AXTXT: Build (VS2013 x86)",
+            "type": "shell",
+            "command": "call \"%AXTXT_VCVARSALL%\" x86 && nmake /nologo",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "AXTXT: Test (VS2013 x86)",
+            "type": "shell",
+            "command": "call \"%AXTXT_VCVARSALL%\" x86 && nmake /nologo test",
+            "group": "test",
+            "problemMatcher": "$msCompile"
+        }
+    ]
+}

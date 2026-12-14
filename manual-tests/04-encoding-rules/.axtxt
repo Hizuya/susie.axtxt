@@ -1,0 +1,9 @@
+; 隠し属性付きフォルダー INI
+[Document:??-原稿*.txt]
+Encoding=CP932
+
+[Document:??-原稿?.txt]
+Encoding=EUC-JP
+
+[Document:01-原稿1.TXT]
+Encoding=UTF-16BE

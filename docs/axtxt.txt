@@ -1,0 +1,64 @@
+AXTXT Susie Plug-in  Version 1.4.0.0
+Copyright (c) 2026 Hizuya Atsuzaki
+
+■ 概要
+
+  AXTXT は、テキスト（.txt）や Markdown（.md）をページごとの
+  BMP 画像が入った仮想書庫として開く Susie 書庫プラグインです。
+  アプリの書庫一覧で page000001.bmp などを選ぶと、そのページを
+  表示できます。元の文書は書き換えず、BMP の生成はメモリー上で行います。
+
+■ 動作環境
+
+  Windows 10 以降と、x86（32 ビット）の Susie 書庫プラグインを
+  読み込めるアプリが必要です。
+
+■ 配布ファイル
+
+  axtxt.spi        プラグイン本体
+  axtxt.ini        既定の設定ファイル
+  axtxt.txt        この説明書
+  LICENSE          AXTXT 本体の MIT License
+  MD4C-LICENSE.md  Markdown の解析に使用する MD4C のライセンス
+
+■ インストールと使い方
+
+  1. axtxt.spi と axtxt.ini を、アプリが Susie プラグインを
+     読み込むフォルダーにコピーします。
+  2. アプリの手順に従い、AXTXT を書庫プラグインとして有効にします。
+  3. .txt または .md を書庫として開き、一覧からページを選びます。
+
+  以前の axtxt.ini を引き継ぐ場合は、上書きせずにそのまま使えます。
+  Markdown が開けない場合は、[Plugin] の Extensions に md が
+  含まれているか確認してください。
+
+■ 設定
+
+  アプリがプラグインの設定画面に対応していれば、AXTXT の設定画面で
+  フォント、用紙のサイズ、余白、ページ番号などを変更できます。
+  axtxt.ini を直接編集する場合は UTF-8 で保存してください。
+  各項目の説明と指定例は、配布用の axtxt.ini に記載しています。
+
+  文書の設定を変えたときは、対象の書庫を開き直してください。
+  対象拡張子を変えたときは、アプリに拡張子一覧を再取得させます。
+  再取得の操作が分からない場合は、アプリを再起動してください。
+
+■ アンインストール
+
+  アプリを終了し、プラグインフォルダーから axtxt.spi を削除します。
+  設定が不要であれば、同じフォルダーの axtxt.ini も削除できます。
+
+■ ライセンス
+
+  AXTXT 本体は MIT License です。詳細は LICENSE を参照してください。
+  再配布する場合は LICENSE と MD4C-LICENSE.md を同梱してください。
+
+■ 入手先
+
+  ソースコード  https://github.com/hizuya/susie.axtxt
+  最新版        https://github.com/hizuya/susie.axtxt/releases/latest
+
+■ 主な更新履歴
+
+  1.4.0.0  2026-12-14
+           初公開。
