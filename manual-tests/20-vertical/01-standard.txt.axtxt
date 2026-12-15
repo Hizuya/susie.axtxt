@@ -1,0 +1,17 @@
+[Document]
+Encoding=UTF-8
+WritingDirection=Vertical
+TateChuYoko=Off
+AozoraRuby=Off
+FontFamily=Yu Gothic, Meiryo
+FontSize=24
+Width=240
+Height=360
+MarginLeft=16
+MarginRight=16
+MarginTop=16
+MarginBottom=16
+PageNumberPosition=BottomCenter
+PageNumberFontSize=14
+PageNumberMargin=6
+WordWrapping=Standard

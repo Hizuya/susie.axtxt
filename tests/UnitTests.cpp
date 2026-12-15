@@ -413,6 +413,375 @@ void TestPagination()
 }
 
 /// <summary>
+/// 組版済み文書の指定ページを BMP として取り出す。
+/// </summary>
+/// <param name="document">組版済みの文書。</param>
+/// <param name="page">0 始まりのページ番号。</param>
+/// <returns>
+/// ページの BMP バイト列。
+/// </returns>
+std::vector<BYTE> PlainBitmap(Document& document, size_t page = 0)
+{
+    std::vector<BYTE> bitmap(BitmapSize(document.settings));
+    Check(RenderPage(document, page, bitmap.data()) == Success, "render plain text with ruby");
+    return bitmap;
+}
+
+/// <summary>
+/// ルビの設定と記法、縦横の描画、長い組の処理、Markdown との互換性を検証する。
+/// </summary>
+void TestPlainRuby()
+{
+    const Settings defaults;
+    Check(!defaults.vertical && !defaults.aozoraRuby && !defaults.characterWrap &&
+          defaults.rubySizePercent == 50, "plain text setting defaults");
+    Settings configured;
+    SpiIniError error = {};
+    std::vector<std::wstring> extensions;
+    Check(ValidateSpiIni(L"[Document]\nWritingDirection=Vertical\nAozoraRuby=On\n"
+                         L"RubySizePercent=60\nWordWrapping=Character\n", extensions, error, &configured) &&
+          configured.vertical && configured.aozoraRuby && configured.characterWrap &&
+          configured.rubySizePercent == 60, "plain text setting values");
+    Check(!ValidateSpiIni(L"[Document]\nRubySizePercent=0\n", extensions, error),
+          "accepted a zero ruby size");
+
+    Document document;
+    SetTestPage(document);
+    document.settings.aozoraRuby = true;
+    document.text = L"東京｜駅《えき》で｜お茶《おちゃ》。漢字《かんじ》、こころ《心》、スーパー《店》、Ａbc《英字》。\n"
+                    L"空《》、未完《よみ\n《読み》 ｜\n"
+                    L"語※［＃始め二重山括弧、1-1-52］句※［＃終わり二重山括弧、1-1-53］"
+                    L"※［＃縦線、1-1-35］";
+    Check(Paginate(document) == Success && document.ruby.size() == 6, "Aozora ruby parsing");
+    const wchar_t* parents[] = { L"駅", L"お茶", L"漢字", L"こころ", L"スーパー", L"Ａbc" };
+    for (size_t i = 0; i < _countof(parents); ++i) {
+        const RubySpan& span = document.ruby[i];
+        Check(document.rubyText.substr(span.start, span.length) == parents[i], "wrong ruby base range");
+    }
+    Check(document.rubyText.find(L"空《》、未完《よみ\n《読み》 ｜\n語《句》｜") != std::wstring::npos,
+          "malformed notation or literal markers changed");
+    document.settings.aozoraRuby = false;
+    Check(Paginate(document) == Success && document.ruby.empty() &&
+          document.boundaries.back().paragraph == document.text.size(), "ruby Off did not restore literal text");
+
+    document.settings.aozoraRuby = true;
+    document.settings.width = 180;
+    document.settings.height = 160;
+    document.settings.fontSize = 30;
+    document.settings.left = document.settings.right = document.settings.top = document.settings.bottom = 12;
+    document.settings.lineSpacing = 0;
+    document.settings.vertical = true;
+    document.text = L"星《とてもとてもながいよみかたをつけるいちもじです》";
+    Check(Paginate(document) == Success && document.boundaries.size() == 2, "long ruby should fit after reduction");
+    const std::vector<BYTE> withoutSuffix = PlainBitmap(document);
+    document.text.append(L"あ");
+    Check(Paginate(document) == Success && document.boundaries.size() == 2, "the suffix should fit in the next column");
+    const std::vector<BYTE> withSuffix = PlainBitmap(document);
+    const size_t header = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bool inkInNextColumn = false, inkInRubyColumn = false;
+    for (int y = 0; y < 160; ++y) {
+        for (int x = 0; x < 180; ++x) {
+            const size_t pixel = header + (y * 180 + x) * 3;
+            if (x < 90) {
+                if (withoutSuffix[pixel] != withSuffix[pixel]) inkInNextColumn = true;
+            } else {
+                Check(withoutSuffix[pixel] == withSuffix[pixel], "suffix overlapped the vertical ruby pair");
+                if (x >= 146 && withoutSuffix[pixel] < 200) inkInRubyColumn = true;
+            }
+        }
+    }
+    Check(inkInNextColumn && inkInRubyColumn, "vertical ruby or trailing column was not drawn");
+
+    // 行・列全体に収まらない親文字は、読みを括弧で1回添えた本文と同じ結果になる。
+    const wchar_t* oversized = L"一《いち》\n｜長い親文字が行の端を越えてさらに長く続く《ひらがな》";
+    const wchar_t* literal = L"一《いち》\n長い親文字が行の端を越えてさらに長く続く（ひらがな）";
+    for (bool vertical : { false, true }) {
+        document.settings.vertical = vertical;
+        Document expected;
+        expected.settings = document.settings;
+        expected.text = literal;
+        document.text = oversized;
+        Check(Paginate(document) == Success && Paginate(expected) == Success &&
+              document.boundaries.size() == expected.boundaries.size(), "oversized base pagination");
+        for (size_t page = 0; page + 1 < document.boundaries.size(); ++page)
+            Check(PlainBitmap(document, page) == PlainBitmap(expected, page), "oversized base did not use parentheses");
+    }
+
+    Document markdown;
+    SetTestPage(markdown);
+    markdown.text = L"漢字《かんじ》と **Markdown**";
+    Check(ParseMarkdown(markdown) == Success && Paginate(markdown) == Success, "prepare Markdown baseline");
+    const std::vector<BYTE> original = PlainBitmap(markdown);
+    markdown.settings.vertical = true;
+    markdown.settings.aozoraRuby = true;
+    markdown.settings.characterWrap = true;
+    Check(Paginate(markdown) == Success && PlainBitmap(markdown) == original,
+          "plain text settings affected Markdown");
+}
+
+/// <summary>
+/// 縦横の折り返し方式ごとに、ルビ付きの組、空行、文末の改行が改ページで保たれることを確認する。
+/// </summary>
+void TestRubyPageBoundaries()
+{
+    for (bool vertical : { false, true }) {
+        for (bool character : { false, true }) {
+            Document document;
+            document.settings.vertical = vertical;
+            document.settings.characterWrap = character;
+            document.settings.aozoraRuby = true;
+            document.settings.width = vertical ? 104 : 114;
+            document.settings.height = vertical ? 114 : 104;
+            document.settings.left = document.settings.right = document.settings.top = document.settings.bottom = 12;
+            document.settings.fontSize = 30;
+            document.settings.lineSpacing = 0;
+            document.text = L"あい｜星月《ほしつき》\n\nかき\n";
+
+            Document reference;
+            reference.settings = document.settings;
+            reference.text = L"あい\n｜星月《ほしつき》\n\nかき";
+
+            // 折り返し位置が改ページと重なり、続いて空行と終端の改行が現れる。
+            Check(Paginate(document) == Success && Paginate(reference) == Success &&
+                  document.boundaries.size() == 5 && reference.boundaries.size() == 5,
+                  "ruby continuation, blank page, or trailing newline added or lost a page");
+            Check(document.boundaries[1].paragraph == 0 && document.boundaries[1].line == 1,
+                  "ruby pair was not moved intact to the next page");
+            for (size_t page = 0; page + 1 < document.boundaries.size(); ++page)
+                Check(PlainBitmap(document, page) == PlainBitmap(reference, page),
+                      "page boundary split, repeated, or dropped text or ruby");
+
+            document.text = L"星《\t\t\t\t\tほし》";
+            Check(Paginate(document) == Success && document.ruby.size() == 1 &&
+                  document.boundaries.size() == 2, "ruby containing tabs did not shrink to one line");
+            PlainBitmap(document);
+        }
+    }
+}
+
+/// <summary>
+/// 設定、独立した2桁の判定、列末と改ページでの一体性、ルビとの併用、横書きと Markdown への影響を検証する。
+/// </summary>
+void TestTateChuYoko()
+{
+    Check(Settings().tateChuYoko, "tate-chu-yoko should default to On");
+    Settings configured;
+    SpiIniError error = {};
+    std::vector<std::wstring> extensions;
+    Check(ValidateSpiIni(L"[Document]\nTateChuYoko=Off\n", extensions, error, &configured) &&
+          !configured.tateChuYoko, "TateChuYoko INI value");
+    Check(!ValidateSpiIni(L"[Document]\nTateChuYoko=Unexpected\n", extensions, error),
+          "accepted an unknown TateChuYoko value");
+
+    for (bool character : { false, true }) {
+        for (int width : { 84, 140 }) {
+            Document document;
+            document.settings.vertical = true;
+            document.settings.characterWrap = character;
+            document.settings.width = width;
+            document.settings.height = 76;
+            document.settings.left = document.settings.right = document.settings.top = document.settings.bottom = 12;
+            document.settings.fontSize = 30;
+            document.settings.lineSpacing = 0;
+            document.text = L"あ12い\n";
+            Document reference;
+            reference.settings = document.settings;
+            reference.text = L"あ\n12\nい";
+            Check(Paginate(document) == Success && Paginate(reference) == Success &&
+                  document.boundaries.size() == (width == 84 ? 4u : 3u) &&
+                  reference.boundaries.size() == document.boundaries.size(),
+                  "digit pair should occupy one slot and move intact to the next column");
+            Check(document.boundaries[1].paragraph == 0 &&
+                  document.boundaries[1].line == (width == 84 ? 1u : 2u),
+                  "incorrect page boundary inside the paragraph");
+            for (size_t page = 0; page + 1 < document.boundaries.size(); ++page)
+                Check(PlainBitmap(document, page) == PlainBitmap(reference, page),
+                      "digit pair split, disappeared, or appeared on the wrong page");
+
+            // 二文字分の高さに「あ」と「12」が収まれば、行間が送り量に混ざっていない。
+            document.settings.width = 84;
+            document.settings.height = 84;
+            document.text = L"あ12";
+            for (int spacing : { 0, 24 }) {
+                document.settings.lineSpacing = spacing;
+                Check(Paginate(document) == Success && document.boundaries.size() == 2,
+                      "tate-chu-yoko must advance by one em regardless of line spacing");
+            }
+        }
+    }
+
+    Document document;
+    SetTestPage(document);
+    document.settings.vertical = true;
+    document.settings.height = 400;
+    document.text = L"12";
+    Check(Paginate(document) == Success, "layout isolated digit pair");
+    const std::vector<BYTE> upright = PlainBitmap(document);
+    document.settings.tateChuYoko = false;
+    Check(Paginate(document) == Success && PlainBitmap(document) != upright,
+          "vertical digits were not drawn as a horizontal pair");
+    document.text = L"1、123、2026、3.14、12.34、1,234、Ａ12、A12、12A、A_12、１２、1２3";
+    Check(Paginate(document) == Success, "layout numeric and identifier controls");
+    const std::vector<BYTE> controls = PlainBitmap(document);
+    document.settings.tateChuYoko = true;
+    Check(Paginate(document) == Success && PlainBitmap(document) == controls,
+          "a single digit, long number, decimal or identifier was converted");
+
+
+    document.settings.aozoraRuby = true;
+    document.text = L"A｜12《よみ》、｜B《びー》12、｜1《いち》12、12｜3《さん》、3.｜14《よみ》、.12";
+    Check(Paginate(document) == Success && document.ruby.size() == 5, "layout token boundaries across ruby");
+    const std::vector<BYTE> tokenBoundaries = PlainBitmap(document);
+    document.settings.tateChuYoko = false;
+    Check(Paginate(document) == Success && PlainBitmap(document) == tokenBoundaries,
+          "ruby or a leading decimal point incorrectly created an isolated digit pair");
+    document.settings.tateChuYoko = true;
+    document.text = L"｜12《じゅうに》の｜月《つき》と31日。";
+    Check(Paginate(document) == Success && document.ruby.size() == 2, "layout with ruby");
+    const std::vector<BYTE> verticalRuby = PlainBitmap(document);
+    document.settings.tateChuYoko = false;
+    Check(Paginate(document) == Success && PlainBitmap(document) != verticalRuby,
+          "tate-chu-yoko did not take effect with ruby enabled");
+
+    document.settings.vertical = false;
+    Check(Paginate(document) == Success, "layout horizontal reference");
+    const std::vector<BYTE> horizontal = PlainBitmap(document);
+    document.settings.tateChuYoko = true;
+    Check(Paginate(document) == Success && PlainBitmap(document) == horizontal,
+          "tate-chu-yoko unexpectedly changed horizontal text");
+
+    Document markdown;
+    SetTestPage(markdown);
+    markdown.settings.vertical = true;
+    markdown.text = L"**12日** 31";
+    Check(ParseMarkdown(markdown) == Success && Paginate(markdown) == Success, "layout Markdown reference");
+    const std::vector<BYTE> markdownOn = PlainBitmap(markdown);
+    markdown.settings.tateChuYoko = false;
+    Check(Paginate(markdown) == Success && PlainBitmap(markdown) == markdownOn,
+          "tate-chu-yoko unexpectedly changed Markdown");
+}
+
+/// <summary>
+/// vpal の切り替えが開き括弧、句読点、縦書きの折り返しに与える影響を確認する。
+/// </summary>
+void TestDisableVerticalVpal()
+{
+    Check(Settings().disableVpal, "DisableVpal should default to On");
+    Settings configured;
+    SpiIniError error = {};
+    std::vector<std::wstring> extensions;
+    Check(ValidateSpiIni(L"[Document]\nDisableVpal=Off\n", extensions, error, &configured) &&
+          !configured.disableVpal, "DisableVpal Off INI value");
+    Check(ValidateSpiIni(L"[Document]\nDisableVpal=On\n", extensions, error, &configured) &&
+          configured.disableVpal, "DisableVpal On INI value");
+    Check(!ValidateSpiIni(L"[Document]\nDisableVpal=Unexpected\n", extensions, error),
+          "accepted an unknown DisableVpal value");
+
+    for (const wchar_t* font : { L"Yu Gothic", L"Meiryo" }) {
+        Document document;
+        SetTestPage(document);
+        document.settings.fonts.assign(1, font);
+        document.settings.vertical = true;
+        document.settings.fontSize = 30;
+        document.settings.width = 96;
+        document.settings.height = 106;
+        document.settings.left = document.settings.right = document.settings.top = document.settings.bottom = 8;
+        document.settings.lineSpacing = 0;
+        for (wchar_t ch : { L'（', L'【', L'「', L'［', L'）', L'】', L'、', L'。' }) {
+            const bool opening = ch == L'（' || ch == L'【' || ch == L'「' || ch == L'［';
+            document.text.assign(1, ch);
+            document.settings.disableVpal = true;
+            Check(Paginate(document) == Success && document.font == font, "layout with the requested font");
+            const std::vector<BYTE> bitmap = PlainBitmap(document);
+            const int stride = (document.settings.width * 3 + 3) & ~3;
+            bool hasInk = false;
+            for (int y = 0; y < document.settings.height; ++y) {
+                for (int x = 0; x < document.settings.width; ++x) {
+                    const size_t pixel = 54 + (document.settings.height - 1 - y) * stride + x * 3;
+                    if (bitmap[pixel] >= 128) continue;
+                    hasInk = true;
+                    const int row = y - document.settings.top;
+                    Check(row >= (opening ? 15 : 0) && row < (opening ? 30 : 15),
+                          "vertical punctuation is outside the expected half of its cell");
+                }
+            }
+            Check(hasInk, "vertical punctuation did not render");
+            document.settings.disableVpal = false;
+            Check(Paginate(document) == Success, "layout with the DirectWrite default");
+            const bool shifts = (ch == L'（' || ch == L'【') && std::wstring(font) == L"Yu Gothic";
+            if (shifts) {
+                Check(PlainBitmap(document) != bitmap, "Yu Gothic opening bracket did not respond to DisableVpal");
+            } else if (!opening || std::wstring(font) == L"Meiryo") {
+                Check(PlainBitmap(document) == bitmap, "DisableVpal changed unaffected punctuation");
+            }
+        }
+        document.text = L"（23）";
+        for (bool disableVpal : { false, true }) {
+            document.settings.disableVpal = disableVpal;
+            Check(Paginate(document) == Success && document.boundaries.size() == 2,
+                  "DisableVpal changed the advance of a column filled by brackets and tate-chu-yoko");
+            PlainBitmap(document);
+        }
+        document.settings.vertical = false;
+        Check(Paginate(document) == Success, "layout horizontal punctuation");
+        const std::vector<BYTE> horizontal = PlainBitmap(document);
+        document.settings.disableVpal = false;
+        Check(Paginate(document) == Success && PlainBitmap(document) == horizontal,
+              "DisableVpal changed horizontal text");
+    }
+}
+
+/// <summary>
+/// vkna の既定値と適用範囲、vpal と同時に切り替えたときの描画を確認する。
+/// </summary>
+void TestDisableVerticalVkna()
+{
+    Check(!Settings().disableVkna, "DisableVkna should default to Off");
+    Settings configured;
+    SpiIniError error = {};
+    std::vector<std::wstring> extensions;
+    Check(ValidateSpiIni(L"[Document]\nDisableVkna=On\n", extensions, error, &configured) &&
+          configured.disableVkna, "DisableVkna On INI value");
+    Check(ValidateSpiIni(L"[Document]\nDisableVkna=Off\n", extensions, error, &configured) &&
+          !configured.disableVkna, "DisableVkna Off INI value");
+    Check(!ValidateSpiIni(L"[Document]\nDisableVkna=Unexpected\n", extensions, error),
+          "accepted an unknown DisableVkna value");
+
+    Document document;
+    SetTestPage(document);
+    document.settings.fonts.assign(1, L"Yu Gothic");
+    document.settings.vertical = true;
+    // 括弧には vpal、仮名には vkna が作用するので、片方の指定が他方を無効にしないか比較できる。
+    document.text = L"（あ）\nゃっュ";
+    std::vector<BYTE> pages[2][2];
+    for (int disableVpal = 0; disableVpal < 2; ++disableVpal) {
+        for (int disableVkna = 0; disableVkna < 2; ++disableVkna) {
+            document.settings.disableVpal = disableVpal != 0;
+            document.settings.disableVkna = disableVkna != 0;
+            Check(Paginate(document) == Success && document.font == L"Yu Gothic" &&
+                  document.boundaries.size() == 2, "layout vertical font features");
+            pages[disableVpal][disableVkna] = PlainBitmap(document);
+        }
+    }
+    for (int other = 0; other < 2; ++other) {
+        Check(pages[other][0] != pages[other][1], "vkna did not change vertical kana");
+        Check(pages[0][other] != pages[1][other], "vkna stopped vpal from changing vertical placement");
+    }
+
+    for (bool markdown : { false, true }) {
+        document.settings.vertical = markdown;
+        document.markdown = markdown;
+        if (markdown) Check(ParseMarkdown(document) == Success, "parse Markdown for vkna scope");
+        document.settings.disableVkna = false;
+        Check(Paginate(document) == Success, "layout outside the vertical plain text scope");
+        const std::vector<BYTE> enabled = PlainBitmap(document);
+        document.settings.disableVkna = true;
+        Check(Paginate(document) == Success && PlainBitmap(document) == enabled,
+              "vkna changed horizontal text or Markdown");
+    }
+}
+
+/// <summary>
 /// Markdown の入れ子、文字範囲、文字参照と、ブロック内の改ページを確認する。
 /// </summary>
 void TestMarkdown()
@@ -606,6 +975,11 @@ int main()
         { "Settings reload", TestSettingsReload },
         { "SPI INI editing", TestSpiIniEditing },
         { "Pagination and number layout", TestPagination },
+        { "Plain text writing direction and ruby", TestPlainRuby },
+        { "Ruby at line and page boundaries", TestRubyPageBoundaries },
+        { "Tate-chu-yoko and page boundaries", TestTateChuYoko },
+        { "Vertical vpal setting and punctuation placement", TestDisableVerticalVpal },
+        { "Vertical vkna setting and scope", TestDisableVerticalVkna },
         { "Markdown parsing, pagination and output", TestMarkdown },
         { "GitHub Markdown parsing, pagination and output", TestGitHubMarkdown },
         { "BMP headers and bounds", TestBitmap }

@@ -22,7 +22,7 @@
 
 ## プレビューの内蔵サンプル
 
-[preview-rashomon.txt](../src/preview-rashomon.txt) は UTF-8 のプレーンテキストです。[axtxt.rc](../src/axtxt.rc) が `IDR_AXTXT_PREVIEW_TEXT`（107）の `RCDATA` として取り込みます。ビルド時に `axtxt.spi` に組み込まれ、プレビューは SPI 内のリソースを直接読み込みます。サンプルを編集すると、次回のビルドで SPI に反映されます。本文の末尾に底本、入力・校正、出典と加工内容を記録しています。
+[preview-rashomon.txt](../src/preview-rashomon.txt) は、青空文庫がルビ付きで配布する[『羅生門』](https://www.aozora.gr.jp/cards/000879/card127.html)の `127_ruby_150.zip` の `rashomon.txt` です。Shift_JIS の文字コード、改行、注記を含め、解凍した TXT のバイト列をそのまま保持しています。[axtxt.rc](../src/axtxt.rc) が `IDR_AXTXT_PREVIEW_TEXT`（107）の `RCDATA` として取り込みます。ビルド時に `axtxt.spi` に組み込まれ、プレビューは SPI 内のリソースを直接読み込みます。プレビューはこのリソースを CP932 でデコードします。底本や入力・校正の情報は配布 TXT の末尾に含まれます。
 
 ## MD4C
 

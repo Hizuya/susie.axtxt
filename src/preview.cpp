@@ -488,7 +488,8 @@ try {
     const char* text = resource ? static_cast<const char*>(LockResource(resource)) : NULL;
     if (!text) return ReadError;
     const std::vector<char> bytes(text, text + SizeofResource(module, textResource));
-    if (!DecodeText(bytes, Utf8, settings.priority, preview.document.text)) return ReadError;
+    // 内蔵リソースは青空文庫が配布する Shift_JIS の TXT。
+    if (!DecodeText(bytes, Cp932, settings.priority, preview.document.text)) return ReadError;
     const Result layout = Paginate(preview.document);
     if (layout != Success) return layout;
     preview.state = previousPreview;

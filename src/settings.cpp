@@ -282,6 +282,31 @@ bool DocumentOption(const std::wstring& key, const std::wstring& value, Settings
     if (Equal(key, L"FontSize")) return Number(value, 1, 16384, settings.fontSize);
     if (Equal(key, L"FontWeight")) return Number(value, 1, 999, settings.fontWeight);
     if (Equal(key, L"LineSpacing")) return Number(value, 0, 16384, settings.lineSpacing);
+    if (Equal(key, L"WritingDirection")) {
+        settings.vertical = Equal(value, L"Vertical");
+        return settings.vertical || Equal(value, L"Horizontal");
+    }
+    if (Equal(key, L"DisableVpal")) {
+        settings.disableVpal = Equal(value, L"On");
+        return settings.disableVpal || Equal(value, L"Off");
+    }
+    if (Equal(key, L"DisableVkna")) {
+        settings.disableVkna = Equal(value, L"On");
+        return settings.disableVkna || Equal(value, L"Off");
+    }
+    if (Equal(key, L"TateChuYoko")) {
+        settings.tateChuYoko = Equal(value, L"On");
+        return settings.tateChuYoko || Equal(value, L"Off");
+    }
+    if (Equal(key, L"AozoraRuby")) {
+        settings.aozoraRuby = Equal(value, L"On");
+        return settings.aozoraRuby || Equal(value, L"Off");
+    }
+    if (Equal(key, L"RubySizePercent")) return Number(value, 1, 100, settings.rubySizePercent);
+    if (Equal(key, L"WordWrapping")) {
+        settings.characterWrap = Equal(value, L"Character");
+        return settings.characterWrap || Equal(value, L"Standard");
+    }
     if (Equal(key, L"RenderingMode")) return RenderingMode(value, settings.renderingMode);
     if (Equal(key, L"EnhancedContrast")) {
         if (Equal(value, L"Auto")) {
@@ -575,7 +600,10 @@ bool ValidPageDimensions(const Settings& settings)
 }
 
 Settings::Settings() : encoding(Auto), width(1080), height(1440), left(64), top(64),
-    right(64), bottom(64), fontSize(24), fontWeight(DWRITE_FONT_WEIGHT_NORMAL), lineSpacing(8), textColor(0x000000), backgroundColor(0xffffff),
+    right(64), bottom(64), fontSize(24), fontWeight(DWRITE_FONT_WEIGHT_NORMAL), lineSpacing(8),
+    vertical(false), tateChuYoko(true), disableVpal(true), disableVkna(false),
+    aozoraRuby(false), characterWrap(false), rubySizePercent(50),
+    textColor(0x000000), backgroundColor(0xffffff),
     renderingMode(DWRITE_RENDERING_MODE_DEFAULT), enhancedContrast(-1.0f), grayscaleContrast(1.5f),
     clearTypeLevel(0.0f), gamma(0.0f), pageNumberFormat(L"{page} / {pages}"),
     pageNumberPosition(PageNumberPosition::None), pageNumberFontSize(0), pageNumberMargin(12)

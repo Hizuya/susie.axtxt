@@ -49,9 +49,9 @@ nmake /nologo test
 
 VS Code のタスク名は `AXTXT: Test (VS2013 x86)` です。どちらも次のテストを実行します。
 
-- [C++ ユニットテスト](../tests/UnitTests.cpp)は、文字コード、INI、拡張子、ワイルドカード、設定の再読み込み、ページ境界、Markdown の構文解析と改ページ、BMP のヘッダーや出力範囲を検証します。
+- [C++ ユニットテスト](../tests/UnitTests.cpp)は、文字コード、INI、拡張子、ワイルドカード、設定の再読み込み、ページ境界、縦書き、ルビ、縦中横の折り返し・改ページ、縦書きの `vpal`・`vkna` の切り替え、Markdown の構文解析と改ページ、BMP のヘッダーや出力範囲を検証します。
 - [PowerShell スモークテスト](../tests/SmokeTest.ps1)は、ビルドした SPI の書庫 API を呼び出し、バージョンリソース、設定の反映、項目情報、BMP の生成、ページ番号、描画設定、カラー絵文字などを検証します。Markdown では、罫線、リンク色、タスクリストの枠、注意枠の縦線、相対パスの画像と代替テキスト、画像の改ページも確認します。
 
 ## 対応アプリでの手動テスト
 
-[手動テストの一覧](../manual-tests/README.md)に、用途ごとの入力と確認手順があります。Markdown は基本書式の `10-markdown` から、表、タスクリスト、インライン書式、脚注、注意枠、埋め込み画像の `16-markdown-images` まで機能ごとに確認できます。設定画面のプレビューは [専用の確認手順](../manual-tests/README.md#設定画面のプレビュー)を参照してください。
+[手動テストの一覧](../manual-tests/README.md)に、用途ごとの入力と確認手順があります。Markdown は基本書式の `10-markdown` から、表、タスクリスト、インライン書式、脚注、注意枠、埋め込み画像の `16-markdown-images` まで機能ごとに確認できます。プレーンテキストでは [縦書き](../manual-tests/20-vertical/README.md)、[青空文庫ルビ](../manual-tests/21-ruby/README.md)、[縦中横](../manual-tests/22-tate-chu-yoko/README.md)を確認できます。設定画面のプレビューは [専用の確認手順](../manual-tests/README.md#設定画面のプレビュー)を参照してください。

@@ -22,7 +22,7 @@ using System.Text;
 public static class AxtxtSmoke
 {
     // リソースと GetPluginInfo が返すバージョンの期待値。
-    const string ExpectedVersion = "1.4.0.0";
+    const string ExpectedVersion = "1.5.0.0";
 
     // SPI を改名して読み込み、SPI と同名の INI を参照することも確認する。
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]

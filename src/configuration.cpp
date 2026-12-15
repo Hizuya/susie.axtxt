@@ -62,6 +62,10 @@ const SpinRange nonnegativePixels = { 0, 16384, 1, 0 };
 /// DirectWrite に渡すフォントウェイトの整数範囲。
 /// </summary>
 const SpinRange fontWeights = { 1, 999, 1, 0 };
+/// <summary>
+/// 本文サイズに対するルビサイズの百分率に使う整数範囲。
+/// </summary>
+const SpinRange rubyPercent = { 1, 100, 1, 0 };
 
 /// <summary>
 /// 描画の小数設定に使う増減範囲。ガンマは手入力なら 0.1 未満も指定できる。
@@ -86,6 +90,10 @@ struct Field {
     const wchar_t* choices;
     const SpinRange* spin;
     UINT picker;
+    const wchar_t* displayChoices;
+    bool checkBox; // チェックありは INI の On として扱う。
+    UINT checkBoxCaption; // チェックボックスの左側の見出し。欄を共有するときは先頭だけに指定する。
+    bool verticalOnly; // 横書きの間は値を保持して操作だけを無効にする。
 };
 
 /// <summary>
@@ -135,7 +143,14 @@ const Field bodyFields[] = {
     { L"FontWeight", IDS_AXTXT_LABEL_FONT_WEIGHT, L"400", NULL, &fontWeights },
     { L"TextColor", IDS_AXTXT_LABEL_TEXT_COLOR, L"#000000", NULL, NULL, IDS_AXTXT_PICK_COLOR },
     { L"BackgroundColor", IDS_AXTXT_LABEL_BACKGROUND_COLOR, L"#FFFFFF", NULL, NULL, IDS_AXTXT_PICK_COLOR },
-    { L"LineSpacing", IDS_AXTXT_LABEL_LINE_SPACING, L"8", NULL, &nonnegativePixels }
+    { L"LineSpacing", IDS_AXTXT_LABEL_LINE_SPACING, L"8", NULL, &nonnegativePixels },
+    { L"AozoraRuby", IDS_AXTXT_LABEL_AOZORA_RUBY, L"Off", NULL, NULL, 0, NULL, true, IDS_AXTXT_LABEL_RUBY_SUPPORT },
+    { L"RubySizePercent", IDS_AXTXT_LABEL_RUBY_SIZE, L"50", NULL, &rubyPercent },
+    { L"WordWrapping", IDS_AXTXT_LABEL_WORD_WRAPPING, L"Standard", L"Standard|Character", NULL, 0, L"標準（既定）|文字単位" },
+    { L"WritingDirection", IDS_AXTXT_LABEL_WRITING_DIRECTION, L"Horizontal", L"Horizontal|Vertical", NULL, 0, L"横書き|縦書き" },
+    { L"TateChuYoko", IDS_AXTXT_CHECK_TATE_CHU_YOKO, L"On", NULL, NULL, 0, NULL, true, IDS_AXTXT_LABEL_TATE_CHU_YOKO, true },
+    { L"DisableVpal", IDS_AXTXT_LABEL_DISABLE_VPAL, L"On", NULL, NULL, 0, NULL, true, IDS_AXTXT_LABEL_FONT_FEATURES, true },
+    { L"DisableVkna", IDS_AXTXT_LABEL_DISABLE_VKNA, L"Off", NULL, NULL, 0, NULL, true, 0, true }
 };
 
 /// <summary>
@@ -448,6 +463,64 @@ HWND AddControl(HWND dialog, Editor& editor, const wchar_t* windowClass, const w
     return control;
 }
 /// <summary>
+/// 区切り文字で連結された選択肢から、指定位置の値を取り出す。
+/// </summary>
+/// <param name="choices">縦線で区切った選択肢。</param>
+/// <param name="index">0 始まりの選択位置。</param>
+/// <returns>
+/// 選択位置の値。範囲外の場合は空文字列。
+/// </returns>
+std::wstring ChoiceAt(const wchar_t* choices, LRESULT index)
+{
+    const wchar_t* start = choices;
+    for (LRESULT i = 0; i < index && start; ++i) {
+        start = std::wcschr(start, L'|');
+        if (start) ++start;
+    }
+    if (!start || index < 0) return std::wstring();
+    const wchar_t* end = std::wcschr(start, L'|');
+    return end ? std::wstring(start, end) : std::wstring(start);
+}
+
+/// <summary>
+/// ルビの有効・無効に合わせて、サイズ欄と上下ボタンの編集可否を切り替える。
+/// </summary>
+/// <param name="dialog">設定ダイアログ。</param>
+/// <param name="editor">現在のタブと入力欄を保持する編集状態。</param>
+void UpdateRubySizeControls(HWND dialog, const Editor& editor)
+{
+    const Page& page = pages[editor.active];
+    for (size_t i = 0; i + 1 < page.count; ++i) {
+        if (page.fields[i].label != IDS_AXTXT_LABEL_AOZORA_RUBY) continue;
+        const BOOL enabled = SendMessageW(editor.inputs[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
+        EnableWindow(editor.inputs[i + 1], enabled);
+        EnableWindow(GetDlgItem(dialog, IDC_AXTXT_SPIN_FIRST + static_cast<int>(i + 1)), enabled);
+        return;
+    }
+}
+
+/// <summary>
+/// 書字方向に合わせて、縦書き専用欄の編集可否を切り替える。チェックの状態は保持する。
+/// </summary>
+/// <param name="editor">現在のタブと入力欄を保持する編集状態。</param>
+void UpdateVerticalControls(const Editor& editor)
+{
+    const Page& page = pages[editor.active];
+    BOOL vertical = FALSE;
+    for (size_t i = 0; i < page.count; ++i) {
+        const Field& field = page.fields[i];
+        if (field.label != IDS_AXTXT_LABEL_WRITING_DIRECTION) continue;
+        const LRESULT selected = SendMessageW(editor.inputs[i], CB_GETCURSEL, 0, 0);
+        vertical = Equal(ChoiceAt(field.choices, selected), L"Vertical");
+        break;
+    }
+    for (size_t i = 0; i < page.count; ++i) {
+        if (page.fields[i].verticalOnly)
+            EnableWindow(editor.inputs[i], vertical);
+    }
+}
+
+/// <summary>
 /// タブに応じた編集欄と説明を表示する。
 /// </summary>
 /// <param name="dialog">設定ダイアログ。</param>
@@ -466,7 +539,7 @@ void ShowPage(HWND dialog, Editor& editor, int index)
     const Page& page = pages[index];
     if (!page.fields) {
         editor.initialText = EditText(editor.draft);
-        const RECT bounds = { 15, 51, 379, 199 };
+        const RECT bounds = { 15, 51, 379, 279 };
         HWND control = AddControl(dialog, editor, L"EDIT", L"", WS_TABSTOP | WS_HSCROLL | WS_VSCROLL |
             ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN, true, bounds, IDC_AXTXT_INI_TEXT);
         SendMessageW(control, EM_SETLIMITTEXT, maxIniBytes, 0);
@@ -493,27 +566,44 @@ void ShowPage(HWND dialog, Editor& editor, int index)
         const int top = 50 + static_cast<int>(i) * 18;
         const RECT label = { 15, top + 2, 128, top + 15 };
         const std::wstring labelText = LoadSpiString(editor.module, field.label);
-        AddControl(dialog, editor, L"STATIC", labelText.c_str(), SS_LEFT, false, label,
-                   IDC_AXTXT_LABEL_FIRST + static_cast<int>(i));
+        if (!field.checkBox || field.checkBoxCaption) {
+            const std::wstring caption = field.checkBox
+                ? LoadSpiString(editor.module, field.checkBoxCaption) : labelText;
+            AddControl(dialog, editor, L"STATIC", caption.c_str(), SS_LEFT, false, label,
+                       IDC_AXTXT_LABEL_FIRST + static_cast<int>(i));
+        }
         const RECT bounds = { 129, top, field.picker ? 307 : 379, top + (field.choices ? 105 : 14) };
         const int id = IDC_AXTXT_FIELD_FIRST + static_cast<int>(i);
+        if (field.checkBox) {
+            HWND input = AddControl(dialog, editor, L"BUTTON", labelText.c_str(),
+                WS_TABSTOP | BS_AUTOCHECKBOX, false, bounds, id);
+            SendMessageW(input, BM_SETCHECK, Equal(editor.initialValues[i], L"On") ? BST_CHECKED : BST_UNCHECKED, 0);
+            editor.inputs.push_back(input);
+            continue;
+        }
         HWND input;
         if (field.choices) {
             input = AddControl(dialog, editor, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL |
-                CBS_DROPDOWN | CBS_AUTOHSCROLL, false, bounds, id);
-            const wchar_t* option = field.choices;
+                (field.displayChoices ? CBS_DROPDOWNLIST : CBS_DROPDOWN | CBS_AUTOHSCROLL), false, bounds, id);
+            const wchar_t* option = field.displayChoices ? field.displayChoices : field.choices;
+            LRESULT selection = CB_ERR;
+            LRESULT choiceIndex = 0;
             while (*option) {
                 const wchar_t* end = wcschr(option, L'|');
                 const std::wstring choice = end ? std::wstring(option, end) : std::wstring(option);
                 SendMessageW(input, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(choice.c_str()));
+                if (field.displayChoices && Equal(editor.initialValues[i], ChoiceAt(field.choices, choiceIndex)))
+                    selection = choiceIndex;
+                ++choiceIndex;
                 if (!end) break;
                 option = end + 1;
             }
+            if (field.displayChoices) SendMessageW(input, CB_SETCURSEL, static_cast<WPARAM>(selection), 0);
         } else {
             input = AddControl(dialog, editor, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, true, bounds, id);
             SendMessageW(input, EM_SETLIMITTEXT, maxIniBytes, 0);
         }
-        SetWindowTextW(input, editor.initialValues[i].c_str());
+        if (!field.displayChoices) SetWindowTextW(input, editor.initialValues[i].c_str());
         editor.inputs.push_back(input);
         if (field.spin) {
             const RECT arrows = { 366, top, 379, top + 14 };
@@ -529,6 +619,8 @@ void ShowPage(HWND dialog, Editor& editor, int index)
                        button, IDC_AXTXT_PICK_FIRST + static_cast<int>(i));
         }
     }
+    UpdateRubySizeControls(dialog, editor);
+    UpdateVerticalControls(editor);
     const UINT hint = index == 0 ? IDS_AXTXT_HINT_PLUGIN : IDS_AXTXT_HINT_DOCUMENT;
     SetDlgItemTextW(dialog, IDC_AXTXT_HINT, LoadSpiString(editor.module, hint).c_str());
 }
@@ -549,7 +641,20 @@ void CapturePage(Editor& editor)
     const Page& page = pages[editor.active];
     std::wstring draft = editor.pageDraft;
     for (size_t i = 0; i < page.count; ++i) {
-        const std::wstring value = ControlText(editor.inputs[i]);
+        const Field& field = page.fields[i];
+        std::wstring value;
+        if (field.checkBox) {
+            const bool checked = SendMessageW(editor.inputs[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (checked == Equal(editor.initialValues[i], L"On")) continue;
+            value = checked ? L"On" : L"Off";
+        } else if (field.displayChoices) {
+            const LRESULT selected = SendMessageW(editor.inputs[i], CB_GETCURSEL, 0, 0);
+            if (selected == CB_ERR) continue; // INI テキスト上の不正値は検証時に報告する。
+            value = ChoiceAt(field.choices, selected);
+            if (Equal(value, editor.initialValues[i])) continue;
+        } else {
+            value = ControlText(editor.inputs[i]);
+        }
         if (value != editor.initialValues[i] &&
             !UpdateSpiIniValue(draft, editor.active == 0, page.fields[i].key, value))
             throw std::runtime_error("Cannot update INI.");
@@ -661,32 +766,32 @@ void Accept(HWND dialog, Editor& editor)
 }
 
 /// <summary>
-/// ラベルの範囲にタブの下地を描き、文字を透明背景で重ねる。
+/// ラベルやチェックボックスの範囲にタブの下地を描き、文字を透明背景で重ねる。
 /// </summary>
 /// <param name="tabs">背景を描画するタブコントロール。</param>
-/// <param name="label">描画対象のラベル。</param>
-/// <param name="dc">ラベルの描画先。</param>
+/// <param name="control">描画対象のコントロール。</param>
+/// <param name="dc">コントロールの描画先。</param>
 /// <returns>
-/// ラベルの背景を上書きしないブラシ。
+/// 描いた下地を上書きしないブラシ。
 /// </returns>
-HBRUSH PaintLabelBackground(HWND tabs, HWND label, HDC dc)
+HBRUSH PaintTabBackground(HWND tabs, HWND control, HDC dc)
 {
     const int saved = SaveDC(dc);
     if (!saved) return GetSysColorBrush(COLOR_BTNFACE);
 
     RECT bounds = {};
-    GetClientRect(label, &bounds);
+    GetClientRect(control, &bounds);
     IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
 
-    // ラベルの描画先をタブの座標に合わせて、同じ背景を切り出す。
+    // コントロールの描画先をタブの座標に合わせて、同じ背景を切り出す。
     POINT origin = {};
-    MapWindowPoints(tabs, label, &origin, 1);
+    MapWindowPoints(tabs, control, &origin, 1);
     OffsetViewportOrgEx(dc, origin.x, origin.y, NULL);
     SendMessageW(tabs, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
     RestoreDC(dc, saved);
 
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    SetTextColor(dc, GetSysColor(IsWindowEnabled(control) ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
     return static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
 }
 
@@ -756,13 +861,17 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
         }
         Editor* editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(dialog, DWLP_USER));
         if (!editor) return FALSE;
-        if (message == WM_CTLCOLORSTATIC) {
-            HWND label = reinterpret_cast<HWND>(context);
-            const int id = GetDlgCtrlID(label);
-            if (id >= IDC_AXTXT_LABEL_FIRST &&
-                id < IDC_AXTXT_LABEL_FIRST + static_cast<int>(pages[editor->active].count)) {
+        const Page& page = pages[editor->active];
+        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORBTN) {
+            const HWND control = reinterpret_cast<HWND>(context);
+            const int id = GetDlgCtrlID(control);
+            const int field = id - IDC_AXTXT_FIELD_FIRST;
+            const bool checkBox = field >= 0 && field < static_cast<int>(page.count) && page.fields[field].checkBox;
+            const bool label = id >= IDC_AXTXT_LABEL_FIRST &&
+                id < IDC_AXTXT_LABEL_FIRST + static_cast<int>(page.count);
+            if (checkBox || label) {
                 return reinterpret_cast<INT_PTR>(
-                    PaintLabelBackground(GetDlgItem(dialog, IDC_AXTXT_TABS), label, reinterpret_cast<HDC>(parameter)));
+                    PaintTabBackground(GetDlgItem(dialog, IDC_AXTXT_TABS), control, reinterpret_cast<HDC>(parameter)));
             }
         }
         if (message == WM_NOTIFY && parameter == IDC_AXTXT_TABS &&
@@ -772,7 +881,6 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
             if (index >= 0 && index <= textPage) ShowPage(dialog, *editor, index);
             return TRUE;
         }
-        const Page& page = pages[editor->active];
         if (message == WM_NOTIFY && reinterpret_cast<NMHDR*>(context)->code == UDN_DELTAPOS &&
             parameter >= IDC_AXTXT_SPIN_FIRST && parameter < IDC_AXTXT_SPIN_FIRST + page.count) {
             const size_t index = parameter - IDC_AXTXT_SPIN_FIRST;
@@ -781,6 +889,18 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
             // 位置は変更せず、増減は現在の入力文字列に対して処理する。
             SetWindowLongPtrW(dialog, DWLP_MSGRESULT, TRUE);
             return TRUE;
+        }
+        if (message == WM_COMMAND &&
+            LOWORD(parameter) >= IDC_AXTXT_FIELD_FIRST && LOWORD(parameter) < IDC_AXTXT_FIELD_FIRST + page.count) {
+            const UINT label = page.fields[LOWORD(parameter) - IDC_AXTXT_FIELD_FIRST].label;
+            if (HIWORD(parameter) == BN_CLICKED && label == IDS_AXTXT_LABEL_AOZORA_RUBY) {
+                UpdateRubySizeControls(dialog, *editor);
+                return TRUE;
+            }
+            if (HIWORD(parameter) == CBN_SELCHANGE && label == IDS_AXTXT_LABEL_WRITING_DIRECTION) {
+                UpdateVerticalControls(*editor);
+                return TRUE;
+            }
         }
         if (message == WM_COMMAND && HIWORD(parameter) == BN_CLICKED &&
             LOWORD(parameter) >= IDC_AXTXT_PICK_FIRST && LOWORD(parameter) < IDC_AXTXT_PICK_FIRST + page.count) {

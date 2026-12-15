@@ -1,4 +1,4 @@
-AXTXT Susie Plug-in  Version 1.4.0.0
+AXTXT Susie Plug-in  Version 1.5.0.0
 Copyright (c) 2026 Hizuya Atsuzaki
 
 ■ 概要
@@ -39,6 +39,9 @@ Copyright (c) 2026 Hizuya Atsuzaki
   axtxt.ini を直接編集する場合は UTF-8 で保存してください。
   各項目の説明と指定例は、配布用の axtxt.ini に記載しています。
 
+  プレーンテキストは「本文」タブで横書きまたは縦書きに設定できます。
+  青空文庫形式のルビを解釈するように設定できます (これは横書きでも使えます)。
+
   文書の設定を変えたときは、対象の書庫を開き直してください。
   対象拡張子を変えたときは、アプリに拡張子一覧を再取得させます。
   再取得の操作が分からない場合は、アプリを再起動してください。
@@ -59,6 +62,11 @@ Copyright (c) 2026 Hizuya Atsuzaki
   最新版        https://github.com/hizuya/susie.axtxt/releases/latest
 
 ■ 主な更新履歴
+
+  1.5.0.0  2026-12-16
+           プレーンテキストの縦書きに対応。
+           青空文庫形式のルビに対応。
+           折り返し方式の設定を追加。
 
   1.4.0.0  2026-12-14
            初公開。

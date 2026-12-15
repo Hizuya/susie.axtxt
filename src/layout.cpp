@@ -6,11 +6,176 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace axtxt {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+/// <summary>
+/// 全角の縦線を省略したルビで、親文字の開始位置を判定するための文字種。
+/// </summary>
+enum class RubyScript { Other, Han, Hiragana, Katakana, Latin, Greek, Cyrillic };
+
+/// <summary>
+/// UTF-16 の次のコードポイントを読み、サロゲートペアをまとめて進める。
+/// </summary>
+/// <param name="text">読み取る文字列。</param>
+/// <param name="offset">読み取り位置。読み取ったコード単位数だけ進める。</param>
+/// <returns>
+/// 次のコードポイント。
+/// </returns>
+UINT32 NextCodePoint(const std::wstring& text, size_t& offset)
+{
+    const UINT32 lead = text[offset++];
+    if (lead >= 0xd800 && lead <= 0xdbff && offset < text.size()) {
+        const UINT32 trail = text[offset];
+        if (trail >= 0xdc00 && trail <= 0xdfff) {
+            ++offset;
+            return 0x10000u + ((lead - 0xd800u) << 10) + (trail - 0xdc00u);
+        }
+    }
+    return lead;
+}
+
+/// <summary>
+/// ルビ記法で親文字の範囲を判定するために、文字種を分類する。
+/// </summary>
+/// <param name="cp">判定するコードポイント。</param>
+/// <param name="previous">長音符や結合文字の判定に使う直前の文字種。</param>
+/// <returns>
+/// 親文字の判定に使う文字種。
+/// </returns>
+RubyScript RubyCharacter(UINT32 cp, RubyScript previous)
+{
+    if (cp == L'ー' || cp == 0xff70)
+        return previous == RubyScript::Hiragana || previous == RubyScript::Katakana ? previous : RubyScript::Other;
+    if (cp == 0x3099 || cp == 0x309a || cp == 0xff9e || cp == 0xff9f ||
+        (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef))
+        return previous;
+    if (cp == L'仝' || cp == L'々' || cp == L'〆' || cp == L'〇' || cp == L'ヶ' ||
+        (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+        (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0x20000 && cp <= 0x2ebef) ||
+        (cp >= 0x2ebf0 && cp <= 0x2ee5f) || (cp >= 0x2f800 && cp <= 0x2fa1f) ||
+        (cp >= 0x30000 && cp <= 0x323af))
+        return RubyScript::Han;
+    if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309d && cp <= 0x309f))
+        return RubyScript::Hiragana;
+    if ((cp >= 0x30a1 && cp <= 0x30fa) || (cp >= 0x30fd && cp <= 0x30ff) ||
+        (cp >= 0x31f0 && cp <= 0x31ff) || (cp >= 0xff66 && cp <= 0xff9d))
+        return RubyScript::Katakana;
+    if ((cp >= L'A' && cp <= L'Z') || (cp >= L'a' && cp <= L'z') ||
+        (cp >= 0xff21 && cp <= 0xff3a) || (cp >= 0xff41 && cp <= 0xff5a))
+        return RubyScript::Latin;
+    if ((cp >= 0xc0 && cp <= 0x024f) || (cp >= 0x0370 && cp <= 0x052f) ||
+        (cp >= 0x1e00 && cp <= 0x1fff)) {
+        const wchar_t character = static_cast<wchar_t>(cp);
+        WORD type = 0;
+        if (GetStringTypeW(CT_CTYPE1, &character, 1, &type) && (type & C1_ALPHA)) {
+            if ((cp >= 0x0370 && cp <= 0x03ff) || cp >= 0x1f00) return RubyScript::Greek;
+            if (cp >= 0x0400 && cp <= 0x052f) return RubyScript::Cyrillic;
+            return RubyScript::Latin;
+        }
+    }
+    return RubyScript::Other;
+}
+
+/// <summary>
+/// 元の本文を保持したまま、ルビ記法を取り除いた表示用本文と親文字の範囲を作る。
+/// </summary>
+/// <param name="document">プレーンテキストとルビ設定を持つ文書。解析結果も同じ文書に格納する。</param>
+void PrepareRubyText(Document& document)
+{
+    document.rubyText.clear();
+    document.ruby.clear();
+    if (document.markdown || !document.settings.aozoraRuby) return;
+
+    // 青空文庫の外字注記のうち、ルビ記号そのものを表す3種類を先に識別する。
+    struct Literal { const wchar_t* notation; size_t length; wchar_t value; };
+    const Literal literals[] = {
+        { L"※［＃始め二重山括弧、1-1-52］", _countof(L"※［＃始め二重山括弧、1-1-52］") - 1, L'《' },
+        { L"※［＃終わり二重山括弧、1-1-53］", _countof(L"※［＃終わり二重山括弧、1-1-53］") - 1, L'》' },
+        { L"※［＃縦線、1-1-35］", _countof(L"※［＃縦線、1-1-35］") - 1, L'｜' }
+    };
+    std::wstring source;
+    std::vector<bool> literal;
+    source.reserve(document.text.size());
+    literal.reserve(document.text.size());
+    for (size_t offset = 0; offset < document.text.size();) {
+        wchar_t ch = document.text[offset++];
+        bool escaped = false;
+        if (ch == L'※') {
+            for (const Literal& entry : literals) {
+                if (document.text.compare(offset - 1, entry.length, entry.notation) != 0) continue;
+                offset += entry.length - 1;
+                ch = entry.value;
+                escaped = true;
+                break;
+            }
+        }
+        source.push_back(ch);
+        literal.push_back(escaped);
+    }
+
+    const size_t none = std::wstring::npos;
+    size_t written = 0, marker = none, runStart = 0;
+    RubyScript script = RubyScript::Other;
+    for (size_t offset = 0; offset < source.size();) {
+        const wchar_t ch = source[offset];
+        if (ch == L'\n' || ch == L'\r' || ch == L'\u2028' || ch == L'\u2029') {
+            marker = none;
+        } else if (!literal[offset] && ch == L'｜') {
+            marker = offset;
+        } else if (!literal[offset] && ch == L'《') {
+            size_t close = offset + 1;
+            while (close < source.size()) {
+                const wchar_t next = source[close];
+                if (next == L'\n' || next == L'\r' || next == L'\u2028' || next == L'\u2029' ||
+                    (!literal[close] && (next == L'《' || next == L'》' || next == L'｜'))) break;
+                ++close;
+            }
+            const size_t begin = marker != none ? marker + 1 : (script == RubyScript::Other ? offset : runStart);
+            if (begin < offset && close > offset + 1 && close < source.size() && source[close] == L'》' &&
+                source.find_first_not_of(L" \t\u3000", offset + 1) < close &&
+                source.find_first_not_of(L" \t\u3000", begin) < offset) {
+                const size_t prefix = marker != none ? marker : begin;
+                document.rubyText.append(source, written, prefix - written);
+                RubySpan span = { static_cast<UINT32>(document.rubyText.size()), static_cast<UINT32>(offset - begin),
+                    source.substr(offset + 1, close - offset - 1) };
+                document.rubyText.append(source, begin, offset - begin);
+                document.ruby.push_back(std::move(span));
+                written = close + 1;
+                offset = written;
+                marker = none;
+                script = RubyScript::Other;
+                continue;
+            }
+            marker = none;
+            script = RubyScript::Other;
+            // 壊れた候補は原文に残し、次の記号や改行から解析を再開する。
+            offset = close;
+            continue;
+        }
+        const size_t start = offset;
+        const RubyScript current = RubyCharacter(NextCodePoint(source, offset), script);
+        if (current != script) runStart = start;
+        script = current;
+    }
+    document.rubyText.append(source, written, std::wstring::npos);
+}
+
+/// <summary>
+/// プレーンテキストの組版に渡す本文を選ぶ。
+/// </summary>
+/// <param name="document">原文とルビ解析後の本文を持つ文書。</param>
+/// <returns>
+/// ルビが有効なら解析後の本文、無効なら原文。
+/// </returns>
+const std::wstring& PlainText(const Document& document)
+{
+    return document.settings.aozoraRuby ? document.rubyText : document.text;
+}
 
 /// <summary>
 /// 解決済みのハンドルが通常のファイルを指すことを確かめる。
@@ -155,9 +320,9 @@ struct LineMetrics {
 /// <returns>
 /// ピクセル単位の行の高さとベースラインの位置。
 /// </returns>
-LineMetrics MeasureFontLine(const DWRITE_FONT_METRICS& metrics, int size)
+LineMetrics MeasureFontLine(const DWRITE_FONT_METRICS& metrics, float size)
 {
-    const float scale = static_cast<float>(size) / metrics.designUnitsPerEm;
+    const float scale = size / metrics.designUnitsPerEm;
     const float ascent = metrics.ascent * scale;
     const float descent = metrics.descent * scale;
     const float leading = (std::max)(0.0f, metrics.lineGap * scale);
@@ -243,12 +408,13 @@ std::wstring FormatPageNumber(const std::wstring& format, size_t page, size_t pa
 }
 
 /// <summary>
-/// DirectWrite でインライン画像の場所を確保する。画像の描画は本文のクリップ内で行う。
+/// DirectWrite で画像やルビ、縦中横の場所を確保する。実際の描画は本文のクリップ内で行う。
 /// </summary>
-class MarkdownImageSlot : public Microsoft::WRL::RuntimeClass<
+class InlineSlot : public Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IDWriteInlineObject> {
 public:
-    MarkdownImageSlot(float width, float height) : metrics_(DWRITE_INLINE_OBJECT_METRICS{ width, height, height, FALSE }) {}
+    InlineSlot(float width, float height, float baseline, BOOL supportsSideways, DWRITE_BREAK_CONDITION breaks)
+        : metrics_(DWRITE_INLINE_OBJECT_METRICS{ width, height, baseline, supportsSideways }), breaks_(breaks) {}
 
     IFACEMETHODIMP Draw(void*, IDWriteTextRenderer*, FLOAT, FLOAT, BOOL, BOOL, IUnknown*) { return S_OK; }
     IFACEMETHODIMP GetMetrics(DWRITE_INLINE_OBJECT_METRICS* result)
@@ -264,11 +430,12 @@ public:
     }
     IFACEMETHODIMP GetBreakConditions(DWRITE_BREAK_CONDITION* before, DWRITE_BREAK_CONDITION* after)
     {
-        *before = *after = DWRITE_BREAK_CONDITION_CAN_BREAK;
+        *before = *after = breaks_;
         return S_OK;
     }
 private:
     DWRITE_INLINE_OBJECT_METRICS metrics_;
+    DWRITE_BREAK_CONDITION breaks_;
 };
 
 /// <summary>
@@ -322,6 +489,57 @@ struct MarkdownLayout : MarkdownTextLayout {
 };
 
 /// <summary>
+/// 縦中横にする数字の位置、半角数字2桁の横組み、文字枠内に置くための寸法を保持する。
+/// </summary>
+struct TateChuYokoPlacement {
+    ComPtr<IDWriteTextLayout> digits;
+    UINT32 position, line;
+    float scaleX, x, y;
+};
+
+/// <summary>
+/// 親文字または読みに使う DirectWrite の一行組版と、送り量・文字枠の位置を保持する。
+/// </summary>
+struct RubyRun {
+    ComPtr<IDWriteTextLayout> layout;
+    float advance, frameTop, size;
+    std::vector<TateChuYokoPlacement> tateChuYoko;
+};
+
+/// <summary>
+/// 段落内の親文字とルビの組、改ページと描画に使う表示行番号と送り量を保持する。
+/// </summary>
+struct RubyPlacement {
+    UINT32 position, line;
+    float advance;
+    RubyRun base, reading;
+};
+
+/// <summary>
+/// プレーンテキストの段落を組版した結果と、別に描画するルビ付きの組や縦中横を保持する。
+/// </summary>
+struct PlainParagraph {
+    ComPtr<IDWriteTextLayout> text;
+    std::vector<RubyPlacement> ruby;
+    std::vector<TateChuYokoPlacement> tateChuYoko;
+    UINT32 lineCount;
+};
+
+/// <summary>
+/// 文字を上から下に、列を右から左に送る縦書きの方向を設定する。
+/// </summary>
+/// <param name="format">方向を設定する DirectWrite の書式。</param>
+/// <returns>
+/// DirectWrite の処理結果。
+/// </returns>
+HRESULT SetVerticalDirection(IDWriteTextFormat* format)
+{
+    HRESULT status = format->SetReadingDirection(DWRITE_READING_DIRECTION_TOP_TO_BOTTOM);
+    if (SUCCEEDED(status)) status = format->SetFlowDirection(DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT);
+    return status;
+}
+
+/// <summary>
 /// 1文書の改ページや描画に使う DirectWrite オブジェクトと寸法情報を保持する。
 /// </summary>
 class TextLayout {
@@ -342,7 +560,7 @@ public:
     /// <summary>
     /// 折り返し前後の文脈を保ったまま、段落を1つ組版する。
     /// </summary>
-    /// <param name="text">段落を含む文書の UTF-16 本文。</param>
+    /// <param name="document">段落を含む文書と解析済みのルビ情報。</param>
     /// <param name="start">段落の開始位置。単位は UTF-16 コード単位。</param>
     /// <param name="length">段落の長さ。単位は UTF-16 コード単位。</param>
     /// <param name="layout">段落の組版結果の格納先。</param>
@@ -352,8 +570,7 @@ public:
     /// <remarks>
     /// 組版には DirectWrite のシステムフォールバックを使用する。
     /// </remarks>
-    HRESULT Paragraph(const std::wstring& text, UINT32 start, UINT32 length,
-                      ComPtr<IDWriteTextLayout>& layout) const;
+    HRESULT Paragraph(const Document& document, UINT32 start, UINT32 length, PlainParagraph& layout) const;
     /// <summary>
     /// 要求されたページの番号ラベルを1行分作る。
     /// </summary>
@@ -402,6 +619,22 @@ public:
     /// </summary>
     float BodyHeight() const { return bodyHeight_; }
     /// <summary>
+    /// 本文が縦書きかを返す。
+    /// </summary>
+    bool Vertical() const { return vertical_; }
+    /// <summary>
+    /// ページ先頭の行または列で、本文の外側に確保するルビ領域を返す。
+    /// </summary>
+    float RubyCross() const { return rubyCross_; }
+    /// <summary>
+    /// 横書きで、表示行の上端から親文字の文字枠上端までの位置を返す。
+    /// </summary>
+    float BodyFrameTop() const { return bodyFrameTop_; }
+    /// <summary>
+    /// 本文の行送り方向で、ルビ領域とページに収まる行・列が占める範囲を返す。
+    /// </summary>
+    float PlainCross() const { return rubyCross_ + bodyLineHeight_ + (rowsPerPage_ - 1) * pitch_; }
+    /// <summary>
     /// Markdown ブロックを組版し、行高とインデントを取得する。
     /// </summary>
     /// <param name="block">表示する Markdown ブロック。</param>
@@ -428,14 +661,29 @@ public:
     /// </returns>
     float NumberHeight() const { return numberLine_.height; }
 private:
+    /// <summary>
+    /// 折り返しに使う行または列の長さを返す。
+    /// </summary>
+    float InlineLimit() const { return vertical_ ? bodyHeight_ : width_; }
+    HRESULT CreatePlainLayout(const wchar_t* text, UINT32 length, float width, float height,
+                              IDWriteTextLayout** layout) const;
+    HRESULT SetPlainSlot(IDWriteTextLayout* layout, DWRITE_TEXT_RANGE range, float advance, float cross) const;
+    HRESULT LayoutTateChuYoko(IDWriteTextLayout* layout, const wchar_t* text,
+                             std::vector<TateChuYokoPlacement>& placements) const;
+    HRESULT PlainLine(const wchar_t* text, UINT32 length, float size, bool reading, RubyRun& out) const;
+    HRESULT DistributeRuby(const std::wstring& reading, RubyPlacement& out) const;
     HRESULT FormatMarkdownText(const MarkdownBlock& block, const MarkdownText& content, const Settings& settings,
                                float width, MarkdownTextLayout& out, ID2D1Brush* linkBrush) const;
 
     ComPtr<IDWriteFactory2> factory_;
-    ComPtr<IDWriteTextFormat> format_;
+    ComPtr<IDWriteTextFormat> format_, tateChuYokoFormat_;
+    ComPtr<IDWriteTypography> verticalTypography_;
     float width_, pitch_, bodyTop_, bodyHeight_, bodyLineHeight_, numberTop_, listStep_, listMarkerWidth_;
     float quoteStep_;
-    LineMetrics numberLine_;
+    LineMetrics numberLine_, bodyLine_;
+    DWRITE_FONT_METRICS fontMetrics_;
+    float rubyCross_, rubySize_, emTop_, bodyFrameTop_;
+    bool vertical_;
     UINT32 rowsPerPage_;
 };
 
@@ -471,8 +719,29 @@ HRESULT TextLayout::Initialize(const Document& document, const std::wstring& sel
 
     DWRITE_FONT_METRICS metrics;
     font->GetMetrics(&metrics);
-    if (!metrics.designUnitsPerEm) return E_FAIL;
-    const LineMetrics body = MeasureFontLine(metrics, settings.fontSize);
+    if (!metrics.designUnitsPerEm || !(metrics.ascent + metrics.descent)) return E_FAIL;
+    fontMetrics_ = metrics;
+    vertical_ = !document.markdown && settings.vertical;
+    rubySize_ = settings.fontSize * (settings.rubySizePercent / 100.0f);
+    rubyCross_ = document.ruby.empty() || document.markdown ? 0.0f : MeasureFontLine(metrics, rubySize_).height;
+    const float fontSize = static_cast<float>(settings.fontSize);
+    LineMetrics body = MeasureFontLine(metrics, fontSize);
+    emTop_ = static_cast<float>(metrics.ascent) / (metrics.ascent + metrics.descent);
+    if (rubyCross_ > 0 && !vertical_) {
+        // 和文グリフの縦原点から、横書きのベースラインに対する文字枠上端を求める。
+        ComPtr<IDWriteFontFace> face;
+        const UINT32 reference = L'田';
+        UINT16 glyph = 0;
+        DWRITE_GLYPH_METRICS glyphMetrics = {};
+        if (SUCCEEDED(font->CreateFontFace(face.GetAddressOf())) &&
+            SUCCEEDED(face->GetGlyphIndices(&reference, 1, &glyph)) && glyph &&
+            SUCCEEDED(face->GetDesignGlyphMetrics(&glyph, 1, &glyphMetrics))) {
+            emTop_ = static_cast<float>(glyphMetrics.verticalOriginY) / metrics.designUnitsPerEm;
+        }
+    }
+    bodyFrameTop_ = (std::max)(0.0f, body.baseline - emTop_ * fontSize);
+    if (vertical_) body.baseline = fontSize / 2;
+    bodyLine_ = body;
     const PageNumberPosition position = settings.pageNumberPosition;
     // 番号を上に配置する場合は本文の開始位置も下げ、下に配置する場合は本文領域の高さだけを減らす。
     float reserved = 0.0f;
@@ -480,7 +749,7 @@ HRESULT TextLayout::Initialize(const Document& document, const std::wstring& sel
     numberTop_ = 0.0f;
     numberLine_ = LineMetrics();
     if (position != PageNumberPosition::None) {
-        numberLine_ = MeasureFontLine(metrics, PageNumberSize(settings));
+        numberLine_ = MeasureFontLine(metrics, static_cast<float>(PageNumberSize(settings)));
         reserved = numberLine_.height + static_cast<float>(settings.pageNumberMargin);
         if (IsTop(position)) {
             numberTop_ = bodyTop_;
@@ -491,9 +760,9 @@ HRESULT TextLayout::Initialize(const Document& document, const std::wstring& sel
     }
     bodyHeight_ = static_cast<float>(ContentHeight(settings)) - reserved;
     bodyLineHeight_ = body.height;
-    pitch_ = body.height + static_cast<float>(settings.lineSpacing);
+    pitch_ = body.height + (std::max)(rubyCross_, static_cast<float>(settings.lineSpacing));
     width_ = static_cast<float>(ContentWidth(settings));
-    const float size = static_cast<float>(settings.fontSize);
+    const float size = fontSize;
     const unsigned listDepth = document.markdownListDepth;
     const unsigned quoteDepth = document.markdownQuoteDepth;
     listMarkerWidth_ = (std::min)(size * 1.4f, width_ / 4.0f);
@@ -502,27 +771,367 @@ HRESULT TextLayout::Initialize(const Document& document, const std::wstring& sel
     quoteStep_ = quoteDepth ? (std::min)(size * 0.65f, quoteBudget / quoteDepth) : 0.0f;
     const float listBudget = width_ / 2.0f - listMarkerWidth_ - quoteStep_ * quoteDepth;
     listStep_ = listDepth ? (std::min)(size * 1.75f, (std::max)(0.0f, listBudget) / listDepth) : 0.0f;
-    if (body.height <= 0 || body.height > bodyHeight_) return E_INVALIDARG;
-    // 本文領域の高さには、行と行の間の間隔だけを含める。
-    rowsPerPage_ = 1 + static_cast<UINT32>((bodyHeight_ - body.height) / pitch_);
+    const float cross = vertical_ ? width_ : bodyHeight_;
+    if (body.height <= 0 || bodyHeight_ <= 0 || body.height + rubyCross_ > cross) return E_INVALIDARG;
+    // 最初の行の上、または右端の列の右にもルビが入る領域を確保する。
+    rowsPerPage_ = 1 + static_cast<UINT32>((cross - body.height - rubyCross_) / pitch_);
 
     status = factory_->CreateTextFormat(name.c_str(), collection.Get(), weight,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(settings.fontSize),
         L"ja-jp", format_.GetAddressOf());
-    if (SUCCEEDED(status)) status = format_->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+    if (SUCCEEDED(status) && vertical_) status = SetVerticalDirection(format_.Get());
+    if (SUCCEEDED(status)) status = format_->SetWordWrapping(!document.markdown && settings.characterWrap
+        ? DWRITE_WORD_WRAPPING_CHARACTER : DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
     if (SUCCEEDED(status)) status = format_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
                                                              pitch_, body.baseline);
+    if (SUCCEEDED(status) && vertical_) {
+        // DirectWrite は vkna だけを指定すると既定の vpal の位置補正を使わないため、両方を明示する。
+        const DWRITE_FONT_FEATURE features[] = {
+            { static_cast<DWRITE_FONT_FEATURE_TAG>(DWRITE_MAKE_OPENTYPE_TAG('v', 'p', 'a', 'l')),
+                settings.disableVpal ? 0u : 1u },
+            { static_cast<DWRITE_FONT_FEATURE_TAG>(DWRITE_MAKE_OPENTYPE_TAG('v', 'k', 'n', 'a')),
+                settings.disableVkna ? 0u : 1u }
+        };
+        status = factory_->CreateTypography(verticalTypography_.GetAddressOf());
+        if (SUCCEEDED(status)) status = verticalTypography_->AddFontFeature(features[0]);
+        if (SUCCEEDED(status)) status = verticalTypography_->AddFontFeature(features[1]);
+    }
+    if (SUCCEEDED(status) && vertical_ && settings.tateChuYoko) {
+        status = factory_->CreateTextFormat(name.c_str(), collection.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, fontSize, L"ja-jp", tateChuYokoFormat_.GetAddressOf());
+        if (SUCCEEDED(status)) status = tateChuYokoFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
     if (FAILED(status)) return status;
 
     if (resolved) *resolved = name;
     return S_OK;
 }
 
-HRESULT TextLayout::Paragraph(const std::wstring& text, UINT32 start, UINT32 length,
-                               ComPtr<IDWriteTextLayout>& layout) const
+/// <summary>
+/// 縦中横の対象となる半角数字かを判定する。
+/// </summary>
+/// <param name="ch">対象の文字。</param>
+/// <returns>
+/// ASCII の 0～9 の場合は true。
+/// </returns>
+bool IsAsciiDigit(wchar_t ch)
 {
-    return factory_->CreateTextLayout(text.c_str() + start, length, format_.Get(),
-                                      width_, 1.0f, layout.GetAddressOf());
+    return ch >= L'0' && ch <= L'9';
+}
+
+/// <summary>
+/// 数字列の一部とみなす、半角または全角の数字かを判定する。
+/// </summary>
+/// <param name="ch">対象の文字。</param>
+/// <returns>
+/// 半角または全角の 0～9 の場合は true。
+/// </returns>
+bool IsNumberDigit(wchar_t ch)
+{
+    return IsAsciiDigit(ch) || (ch >= L'０' && ch <= L'９');
+}
+
+/// <summary>
+/// 隣接する文字が2桁を数値や識別子の一部にするかを判定する。
+/// </summary>
+/// <param name="ch">2桁に隣接する文字。</param>
+/// <param name="next">対象の2桁から見てさらに外側の文字。</param>
+/// <returns>
+/// 2桁を独立した数字として扱わない場合は true。
+/// </returns>
+bool JoinsDigitPair(wchar_t ch, wchar_t next)
+{
+    const RubyScript script = RubyCharacter(ch, RubyScript::Other);
+    return IsNumberDigit(ch) || script == RubyScript::Latin || script == RubyScript::Greek ||
+           script == RubyScript::Cyrillic || ch == L'_' || ch == L'＿' ||
+           ((ch == L'.' || ch == L',' || ch == L'．' || ch == L'，') && IsNumberDigit(next));
+}
+
+/// <summary>
+/// 本文全体で前後関係を確認し、指定範囲内の独立した半角数字2桁を組版先の位置に対応付ける。
+/// </summary>
+/// <param name="source">ルビ記法を除いた表示用本文、またはルビ無効時の原文。</param>
+/// <param name="begin">抽出対象範囲の開始位置。</param>
+/// <param name="end">抽出対象範囲の直後の位置。</param>
+/// <param name="position">抽出対象範囲が組版先に始まる位置。</param>
+/// <param name="out">見つかった位置を末尾に追加する格納先。</param>
+void FindTateChuYoko(const std::wstring& source, UINT32 begin, UINT32 end, UINT32 position,
+                    std::vector<TateChuYokoPlacement>& out)
+{
+    for (UINT32 start = begin; start + 1 < end; ++start) {
+        if (!IsAsciiDigit(source[start]) || !IsAsciiDigit(source[start + 1])) continue;
+        const UINT32 next = start + 2;
+        const wchar_t before = start ? source[start - 1] : 0;
+        const wchar_t beforeNext = start > 1 ? source[start - 2] : 0;
+        const wchar_t after = next < source.size() ? source[next] : 0;
+        const wchar_t afterNext = next + 1 < source.size() ? source[next + 1] : 0;
+        // 小数点の直後は、整数部を省略した小数でも縦中横にしない。
+        if (before == L'.' || before == L'．' ||
+            JoinsDigitPair(before, beforeNext) || JoinsDigitPair(after, afterNext)) continue;
+
+        TateChuYokoPlacement placement = {};
+        placement.position = position + start - begin;
+        out.push_back(std::move(placement));
+        ++start;
+    }
+}
+
+/// <summary>
+/// プレーンテキスト内の指定範囲を一つのインラインオブジェクトに置き換える。
+/// </summary>
+/// <param name="layout">本文の組版。</param>
+/// <param name="range">一まとまりとして扱う UTF-16 の範囲。</param>
+/// <param name="advance">行・列方向に確保する送り量。</param>
+/// <param name="cross">送り方向と直交する枠の寸法。</param>
+/// <returns>
+/// DirectWrite の処理結果。
+/// </returns>
+HRESULT TextLayout::SetPlainSlot(IDWriteTextLayout* layout, DWRITE_TEXT_RANGE range, float advance, float cross) const
+{
+    const float width = vertical_ ? cross : advance;
+    const float height = vertical_ ? advance : cross;
+    auto slot = Microsoft::WRL::Make<InlineSlot>(width, height, bodyLine_.baseline,
+        TRUE, DWRITE_BREAK_CONDITION_NEUTRAL);
+    return slot ? layout->SetInlineObject(slot.Get(), range) : E_OUTOFMEMORY;
+}
+
+/// <summary>
+/// 抽出済みの2桁を横組みにして、本文中に一文字分の分割されない枠を確保する。
+/// </summary>
+/// <param name="layout">縦書き本文またはルビの親文字の組版。</param>
+/// <param name="text">layout に渡した UTF-16 の文字列。</param>
+/// <param name="placements">対象位置を持つ縦中横の一覧。組版と寸法も同じ一覧に格納する。</param>
+/// <returns>
+/// DirectWrite の処理結果。
+/// </returns>
+HRESULT TextLayout::LayoutTateChuYoko(IDWriteTextLayout* layout, const wchar_t* text,
+                                     std::vector<TateChuYokoPlacement>& placements) const
+{
+    const float em = tateChuYokoFormat_->GetFontSize();
+    for (TateChuYokoPlacement& placement : placements) {
+        HRESULT status = factory_->CreateTextLayout(text + placement.position, 2, tateChuYokoFormat_.Get(),
+            em, em, placement.digits.GetAddressOf());
+        DWRITE_OVERHANG_METRICS ink = {};
+        if (SUCCEEDED(status)) status = placement.digits->GetOverhangMetrics(&ink);
+        if (FAILED(status)) return status;
+
+        // 文字の送り幅ではなく、字形の見える範囲を枠の中央に置く。
+        const float inkWidth = em + ink.left + ink.right;
+        placement.scaleX = inkWidth > em ? em / inkWidth : 1.0f;
+        placement.x = -em / 2 - (em + ink.right - ink.left) * placement.scaleX / 2;
+        placement.y = (ink.top - ink.bottom) / 2;
+
+        const DWRITE_TEXT_RANGE range = { placement.position, 2 };
+        // 半角数字の向きにより DirectWrite は幅を送りに使うため、両軸を一文字分にそろえる。
+        status = SetPlainSlot(layout, range, em, em);
+        if (FAILED(status)) return status;
+    }
+    return S_OK;
+}
+
+/// <summary>
+/// 段落内の位置順に並んだルビまたは縦中横に、折り返し後の行・列番号を設定する。
+/// </summary>
+/// <param name="lines">DirectWrite が返した空でない行・列の寸法一覧。</param>
+/// <param name="placements">段落内の位置で整列された対象の一覧。</param>
+template <class Placement>
+void SetPlainLineNumbers(const std::vector<DWRITE_LINE_METRICS>& lines, std::vector<Placement>& placements)
+{
+    UINT32 line = 0, end = lines[0].length;
+    for (Placement& placement : placements) {
+        while (placement.position >= end && line + 1 < lines.size()) end += lines[++line].length;
+        placement.line = line;
+    }
+}
+
+/// <summary>
+/// 本文やルビを組版し、縦書きの場合はフォント機能を適用してから寸法を計測できるようにする。
+/// </summary>
+/// <param name="text">組版対象の文字列。</param>
+/// <param name="length">文字列の長さ。単位は UTF-16 コード単位。</param>
+/// <param name="width">組版の幅。</param>
+/// <param name="height">組版の高さ。</param>
+/// <param name="layout">組版結果の格納先。</param>
+/// <returns>
+/// DirectWrite の処理結果。
+/// </returns>
+HRESULT TextLayout::CreatePlainLayout(const wchar_t* text, UINT32 length, float width, float height,
+                                     IDWriteTextLayout** layout) const
+{
+    HRESULT status = factory_->CreateTextLayout(text, length, format_.Get(), width, height, layout);
+    if (SUCCEEDED(status) && verticalTypography_ && length) {
+        const DWRITE_TEXT_RANGE range = { 0, length };
+        status = (*layout)->SetTypography(verticalTypography_.Get(), range);
+    }
+    return status;
+}
+
+/// <summary>
+/// 親文字または読みを折り返さずに組版して、行内の送り量を測る。
+/// </summary>
+/// <param name="text">組版対象の文字列。</param>
+/// <param name="length">文字列の長さ。単位は UTF-16 コード単位。</param>
+/// <param name="size">読みの文字サイズ。親文字の場合は本文書式を使う。</param>
+/// <param name="reading">読みを組版するときは true。</param>
+/// <param name="out">組版結果と寸法の格納先。</param>
+/// <returns>
+/// DirectWrite の処理結果。
+/// </returns>
+HRESULT TextLayout::PlainLine(const wchar_t* text, UINT32 length, float size, bool reading, RubyRun& out) const
+{
+    const LineMetrics metrics = reading ? MeasureFontLine(fontMetrics_, size) : bodyLine_;
+    const float cross = reading ? metrics.height : pitch_;
+    HRESULT status = CreatePlainLayout(text, length,
+        vertical_ ? cross : InlineLimit(), vertical_ ? InlineLimit() : cross, out.layout.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(status)) status = out.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (reading && SUCCEEDED(status)) {
+        const DWRITE_TEXT_RANGE range = { 0, length };
+        status = out.layout->SetFontSize(size, range);
+        // タブ幅も文字サイズに合わせ、長いルビを縮めるときに固定幅が残らないようにする。
+        if (SUCCEEDED(status)) status = out.layout->SetIncrementalTabStop(
+            format_->GetIncrementalTabStop() * (size / format_->GetFontSize()));
+        // 縦書きのルビは描画枠の左端に文字枠をそろえる。
+        if (SUCCEEDED(status)) status = out.layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
+            metrics.height, vertical_ ? cross - size / 2 : metrics.baseline);
+    }
+    if (SUCCEEDED(status) && !out.tateChuYoko.empty())
+        status = LayoutTateChuYoko(out.layout.Get(), text, out.tateChuYoko);
+    if (FAILED(status)) return status;
+    out.frameTop = reading ? (std::max)(0.0f, metrics.baseline - emTop_ * size) : 0.0f;
+    out.size = size;
+    if (vertical_) {
+        // 縦方向の送りはクラスター単位で取得し、明示された親文字末尾の空白も含める。
+        UINT32 count = 0;
+        status = out.layout->GetClusterMetrics(NULL, 0, &count);
+        if (status != E_NOT_SUFFICIENT_BUFFER && FAILED(status)) return status;
+        std::vector<DWRITE_CLUSTER_METRICS> clusters(count);
+        status = out.layout->GetClusterMetrics(clusters.data(), count, &count);
+        if (FAILED(status)) return status;
+        out.advance = 0;
+        for (const DWRITE_CLUSTER_METRICS& cluster : clusters) out.advance += cluster.width;
+        return S_OK;
+    }
+    DWRITE_TEXT_METRICS textMetrics = {};
+    status = out.layout->GetMetrics(&textMetrics);
+    if (SUCCEEDED(status)) out.advance = textMetrics.widthIncludingTrailingWhitespace;
+    return status;
+}
+
+/// <summary>
+/// 親文字より短い複数文字の和文ルビを、両端と字間のアキが 1:2:1 になるように配置する。
+/// </summary>
+/// <param name="reading">字間調整の対象となる読み。</param>
+/// <param name="out">親文字と読みの組版を持つ組。調整後の読みの送り量も更新する。</param>
+/// <returns>
+/// DirectWrite の処理結果。
+/// </returns>
+HRESULT TextLayout::DistributeRuby(const std::wstring& reading, RubyPlacement& out) const
+{
+    // 欧文を含む読みは、元の字間を保って中央に置く。
+    RubyScript script = RubyScript::Other;
+    for (size_t offset = 0; offset < reading.size();) {
+        script = RubyCharacter(NextCodePoint(reading, offset), script);
+        if (script != RubyScript::Han && script != RubyScript::Hiragana && script != RubyScript::Katakana)
+            return S_OK;
+    }
+    UINT32 count = 0;
+    const HRESULT buffer = out.reading.layout->GetClusterMetrics(NULL, 0, &count);
+    if (buffer != E_NOT_SUFFICIENT_BUFFER && FAILED(buffer)) return buffer;
+    if (count <= 1) return S_OK;
+
+    ComPtr<IDWriteTextLayout1> layout;
+    HRESULT status = out.reading.layout.As(&layout);
+    if (FAILED(status)) return status;
+    // 各文字枠の前後に半分ずつ加えると、両端と字間のアキが 1:2:1 になる。
+    const float halfGap = (out.base.advance - out.reading.advance) / (2.0f * count);
+    const DWRITE_TEXT_RANGE range = { 0, static_cast<UINT32>(reading.size()) };
+    status = layout->SetCharacterSpacing(halfGap, halfGap, 0, range);
+    if (SUCCEEDED(status)) out.reading.advance = out.base.advance;
+    return status;
+}
+
+HRESULT TextLayout::Paragraph(const Document& document, UINT32 start, UINT32 length, PlainParagraph& out) const
+{
+    const std::wstring& text = PlainText(document);
+    const UINT32 stop = start + length;
+    auto span = std::lower_bound(document.ruby.begin(), document.ruby.end(), start,
+        [](const RubySpan& candidate, UINT32 position) { return candidate.start < position; });
+    std::wstring shaped;
+    const wchar_t* body = text.c_str() + start;
+    // ルビ枠で前後の文字が消える前に判定し、描画用文字列の位置に写す。
+    const auto appendBody = [&](UINT32 begin, UINT32 end) {
+        if (tateChuYokoFormat_) FindTateChuYoko(text, begin, end, static_cast<UINT32>(shaped.size()), out.tateChuYoko);
+        shaped.append(text, begin, end - begin);
+    };
+    if (span != document.ruby.end() && span->start < stop) {
+        UINT32 position = start;
+        for (; span != document.ruby.end() && span->start < stop; ++span) {
+            appendBody(position, span->start);
+            RubyPlacement placement = {};
+            placement.position = static_cast<UINT32>(shaped.size());
+            const UINT32 spanEnd = span->start + span->length;
+            if (tateChuYokoFormat_) FindTateChuYoko(text, span->start, spanEnd, 0, placement.base.tateChuYoko);
+            HRESULT status = PlainLine(text.c_str() + span->start, span->length, 0, false, placement.base);
+            if (FAILED(status)) return status;
+            if (placement.base.advance > InlineLimit()) {
+                appendBody(span->start, spanEnd);
+                shaped.push_back(L'（');
+                shaped.append(span->reading);
+                shaped.push_back(L'）');
+            } else {
+                float size = rubySize_;
+                for (;;) {
+                    status = PlainLine(span->reading.c_str(), static_cast<UINT32>(span->reading.size()),
+                        size, true, placement.reading);
+                    if (FAILED(status)) return status;
+                    if (placement.reading.advance <= InlineLimit()) break;
+                    // 描画時の丸めを考慮し、次の測定で同じ寸法が返っても縮小を進める。
+                    const float smaller = size * (std::min)(0.99f, InlineLimit() / placement.reading.advance);
+                    if (smaller <= 0.0f || smaller >= size) return E_INVALIDARG;
+                    size = smaller;
+                }
+                if (placement.reading.advance < placement.base.advance) {
+                    status = DistributeRuby(span->reading, placement);
+                    if (FAILED(status)) return status;
+                }
+                placement.advance = (std::max)(placement.base.advance, placement.reading.advance);
+                shaped.push_back(L'\ufffc');
+                out.ruby.push_back(std::move(placement));
+            }
+            position = spanEnd;
+        }
+        appendBody(position, stop);
+        body = shaped.c_str();
+        length = static_cast<UINT32>(shaped.size());
+    } else if (tateChuYokoFormat_) {
+        FindTateChuYoko(text, start, stop, 0, out.tateChuYoko);
+    }
+
+    HRESULT status = CreatePlainLayout(body, length,
+        vertical_ ? pitch_ : width_, vertical_ ? bodyHeight_ : 1.0f, out.text.GetAddressOf());
+    if (FAILED(status)) return status;
+    for (const RubyPlacement& placement : out.ruby) {
+        const DWRITE_TEXT_RANGE range = { placement.position, 1 };
+        status = SetPlainSlot(out.text.Get(), range, placement.advance, bodyLine_.height);
+        if (FAILED(status)) return status;
+    }
+    if (!out.tateChuYoko.empty()) {
+        status = LayoutTateChuYoko(out.text.Get(), body, out.tateChuYoko);
+        if (FAILED(status)) return status;
+    }
+    DWRITE_TEXT_METRICS metrics = {};
+    status = out.text->GetMetrics(&metrics);
+    if (FAILED(status)) return status;
+    out.lineCount = metrics.lineCount;
+    if (out.ruby.empty() && out.tateChuYoko.empty()) return S_OK;
+
+    std::vector<DWRITE_LINE_METRICS> lines(out.lineCount);
+    UINT32 count = 0;
+    status = out.text->GetLineMetrics(lines.data(), out.lineCount, &count);
+    if (FAILED(status)) return status;
+    SetPlainLineNumbers(lines, out.ruby);
+    SetPlainLineNumbers(lines, out.tateChuYoko);
+    return S_OK;
 }
 
 /// <summary>
@@ -589,7 +1198,8 @@ HRESULT TextLayout::Markdown(const MarkdownBlock& block, const Settings& setting
     const float availableIndent = (std::max)(0.0f, width_ / 2.0f - listIndent - quoteIndent);
     float markerWidth = 0.0f;
     if (!block.marker.empty()) {
-        HRESULT status = Paragraph(block.marker, 0, static_cast<UINT32>(block.marker.size()), out.marker);
+        HRESULT status = factory_->CreateTextLayout(block.marker.c_str(), static_cast<UINT32>(block.marker.size()),
+            format_.Get(), width_, 1.0f, out.marker.GetAddressOf());
         DWRITE_TEXT_METRICS metrics = {};
         if (SUCCEEDED(status)) status = out.marker->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_DEFAULT, 0.0f, 0.0f);
         if (SUCCEEDED(status)) status = out.marker->GetMetrics(&metrics);
@@ -718,7 +1328,8 @@ HRESULT TextLayout::FormatMarkdownText(const MarkdownBlock& block, const Markdow
         const MarkdownBitmap& bitmap = *image.bitmap;
         const float scale = (std::min)(1.0f, (std::min)(textWidth / bitmap.width, imageHeight / bitmap.height));
         const MarkdownImageLayout placement = { &bitmap, image.position, 0, bitmap.width * scale, bitmap.height * scale, 0.0f };
-        const ComPtr<MarkdownImageSlot> slot = Microsoft::WRL::Make<MarkdownImageSlot>(placement.width, placement.height);
+        const ComPtr<InlineSlot> slot = Microsoft::WRL::Make<InlineSlot>(placement.width, placement.height, placement.height,
+            FALSE, DWRITE_BREAK_CONDITION_CAN_BREAK);
         if (!slot) return E_OUTOFMEMORY;
         const DWRITE_TEXT_RANGE range = { image.position, 1 };
         status = out.text->SetInlineObject(slot.Get(), range);
@@ -1240,6 +1851,43 @@ HRESULT DrawMarkdownBody(const Document& document, const TextLayout& engine, Cur
 }
 
 /// <summary>
+/// 対象ページに含まれる縦中横を、本文中に確保した枠の中央に描く。
+/// </summary>
+/// <param name="text">縦書き本文またはルビの親文字の組版。</param>
+/// <param name="placements">描画対象の縦中横と位置の一覧。</param>
+/// <param name="right">組版の最初の列の右端。</param>
+/// <param name="top">組版の上端。</param>
+/// <param name="pitch">隣り合う列の間の送り量。</param>
+/// <param name="first">ページに含まれる最初の列の番号。</param>
+/// <param name="last">ページに含まれる最後の列の次の番号。</param>
+/// <param name="target">描画先。</param>
+/// <param name="brush">文字色のブラシ。</param>
+/// <returns>
+/// 描画位置の取得に失敗した場合は DirectWrite のエラー。成功時は S_OK。
+/// </returns>
+HRESULT DrawTateChuYoko(IDWriteTextLayout* text, const std::vector<TateChuYokoPlacement>& placements,
+                        float right, float top, float pitch, UINT32 first, UINT32 last,
+                        ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush)
+{
+    D2D1::Matrix3x2F saved;
+    target->GetTransform(&saved);
+    for (const TateChuYokoPlacement& placement : placements) {
+        if (placement.line < first || placement.line >= last) continue;
+        float hitX, hitY;
+        DWRITE_HIT_TEST_METRICS hit = {};
+        const HRESULT status = text->HitTestTextPosition(placement.position, FALSE, &hitX, &hitY, &hit);
+        if (FAILED(status)) return status;
+        const D2D1::Matrix3x2F transform(placement.scaleX, 0.0f, 0.0f, 1.0f,
+            right - placement.line * pitch + placement.x, top + hit.top + placement.y);
+        target->SetTransform(transform * saved);
+        target->DrawTextLayout(D2D1::Point2F(), placement.digits.Get(), brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        target->SetTransform(saved);
+    }
+    return S_OK;
+}
+
+/// <summary>
 /// プレーンテキストの指定された範囲を既存の固定行高で描く。
 /// </summary>
 /// <param name="document">改ページ済みのプレーンテキスト文書。</param>
@@ -1254,30 +1902,69 @@ HRESULT DrawMarkdownBody(const Document& document, const TextLayout& engine, Cur
 HRESULT DrawPlainBody(const Document& document, const TextLayout& engine, Cursor begin, Cursor stop,
                       ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush)
 {
+    const std::wstring& text = PlainText(document);
+    const bool vertical = engine.Vertical();
+    const float pitch = engine.Pitch();
     const float left = static_cast<float>(document.settings.left);
+    const float right = static_cast<float>(document.settings.width - document.settings.right);
     const float top = engine.BodyTop();
+    const D2D1_DRAW_TEXT_OPTIONS options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
     UINT32 paragraph = begin.paragraph;
     UINT32 rows = 0;
     while (paragraph < stop.paragraph || (paragraph == stop.paragraph && stop.line != 0)) {
-        const UINT32 end = ParagraphEnd(document.text, paragraph);
+        const UINT32 end = ParagraphEnd(text, paragraph);
         const UINT32 firstLine = paragraph == begin.paragraph ? begin.line : 0;
         if (paragraph < end) {
-            ComPtr<IDWriteTextLayout> layout;
-            DWRITE_TEXT_METRICS metrics = {};
-            HRESULT status = engine.Paragraph(document.text, paragraph, end - paragraph, layout);
-            if (SUCCEEDED(status)) status = layout->GetMetrics(&metrics);
+            PlainParagraph layout = {};
+            HRESULT status = engine.Paragraph(document, paragraph, end - paragraph, layout);
             if (FAILED(status)) return status;
-            const UINT32 lastLine = paragraph == stop.paragraph ? stop.line : metrics.lineCount;
-            // 描画原点をずらして段落全体を描くことで、ページ境界が文字の組版に影響しないようにする。
-            const float origin = top + (static_cast<float>(rows) - firstLine) * engine.Pitch();
-            target->DrawTextLayout(D2D1::Point2F(left, origin), layout.Get(), brush,
-                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            const UINT32 lastLine = paragraph == stop.paragraph ? stop.line : layout.lineCount;
+            // 段落全体の組版は保ったまま、対象の行・列が本文の先頭に来るよう描画原点をずらす。
+            const float offset = (static_cast<float>(rows) - firstLine) * pitch;
+            const float x = vertical ? right - engine.RubyCross() - pitch - offset : left;
+            const float y = vertical ? top : top + engine.RubyCross() + offset;
+            target->DrawTextLayout(D2D1::Point2F(x, y), layout.text.Get(), brush, options);
+            if (!layout.tateChuYoko.empty()) {
+                status = DrawTateChuYoko(layout.text.Get(), layout.tateChuYoko, x + pitch, y, pitch,
+                    firstLine, lastLine, target, brush);
+                if (FAILED(status)) return status;
+            }
+            for (const RubyPlacement& placement : layout.ruby) {
+                if (placement.line < firstLine || placement.line >= lastLine) continue;
+                float hitX, hitY;
+                DWRITE_HIT_TEST_METRICS hit = {};
+                status = layout.text->HitTestTextPosition(placement.position, FALSE, &hitX, &hitY, &hit);
+                if (FAILED(status)) return status;
+                const float baseOffset = (placement.advance - placement.base.advance) / 2;
+                const float rubyOffset = (placement.advance - placement.reading.advance) / 2;
+                const float line = placement.line * pitch;
+                if (vertical) {
+                    const float column = x - line;
+                    const float start = y + hit.top;
+                    target->DrawTextLayout(D2D1::Point2F(column, start + baseOffset),
+                        placement.base.layout.Get(), brush, options);
+                    if (!placement.base.tateChuYoko.empty()) {
+                        status = DrawTateChuYoko(placement.base.layout.Get(), placement.base.tateChuYoko,
+                            column + pitch, start + baseOffset, pitch, 0, 1, target, brush);
+                        if (FAILED(status)) return status;
+                    }
+                    target->DrawTextLayout(D2D1::Point2F(column + pitch, start + rubyOffset),
+                        placement.reading.layout.Get(), brush, options);
+                } else {
+                    const float row = y + line;
+                    const float start = x + hit.left;
+                    target->DrawTextLayout(D2D1::Point2F(start + baseOffset, row),
+                        placement.base.layout.Get(), brush, options);
+                    target->DrawTextLayout(D2D1::Point2F(start + rubyOffset, row + engine.BodyFrameTop() - placement.reading.size - placement.reading.frameTop),
+                        placement.reading.layout.Get(), brush, options);
+                }
+            }
             rows += lastLine - firstLine;
         } else {
             ++rows;
         }
         if (paragraph == stop.paragraph) break;
-        paragraph = NextParagraph(document.text, end);
+        paragraph = NextParagraph(text, end);
     }
     return S_OK;
 }
@@ -1313,9 +2000,10 @@ HRESULT DrawPage(const Document& document, size_t page, ID2D1RenderTarget* targe
     target->BeginDraw();
     target->Clear(D2D1::ColorF(s.backgroundColor));
     // 本文の文字が余白やページ番号欄にはみ出さないようにする。
-    const float height = document.markdown ? layoutEngine.BodyHeight()
-        : layoutEngine.RowsPerPage() * layoutEngine.Pitch() - s.lineSpacing;
-    target->PushAxisAlignedClip(D2D1::RectF(left, top, right, top + height), D2D1_ANTIALIAS_MODE_ALIASED);
+    const float clipLeft = layoutEngine.Vertical() ? right - layoutEngine.PlainCross() : left;
+    const float clipHeight = document.markdown || layoutEngine.Vertical()
+        ? layoutEngine.BodyHeight() : layoutEngine.PlainCross();
+    target->PushAxisAlignedClip(D2D1::RectF(clipLeft, top, right, top + clipHeight), D2D1_ANTIALIAS_MODE_ALIASED);
     status = document.markdown
         ? DrawMarkdownBody(document, layoutEngine, begin, stop, target, brush.Get())
         : DrawPlainBody(document, layoutEngine, begin, stop, target, brush.Get());
@@ -1395,6 +2083,7 @@ std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path
 
 Result Paginate(Document& document)
 {
+    PrepareRubyText(document);
     TextLayout layoutEngine;
     std::wstring font;
     HRESULT status = layoutEngine.Initialize(document, std::wstring(), &font);
@@ -1410,17 +2099,16 @@ Result Paginate(Document& document)
         return Success;
     }
     const UINT32 rowsPerPage = layoutEngine.RowsPerPage();
+    const std::wstring& text = PlainText(document);
     UINT32 remaining = rowsPerPage;
-    for (UINT32 start = 0; start < document.text.size();) {
-        const UINT32 end = ParagraphEnd(document.text, start);
+    for (UINT32 start = 0; start < text.size();) {
+        const UINT32 end = ParagraphEnd(text, start);
         UINT32 count = 1;
         if (start < end) {
-            ComPtr<IDWriteTextLayout> layout;
-            DWRITE_TEXT_METRICS metrics = {};
-            status = layoutEngine.Paragraph(document.text, start, end - start, layout);
-            if (SUCCEEDED(status)) status = layout->GetMetrics(&metrics);
+            PlainParagraph layout = {};
+            status = layoutEngine.Paragraph(document, start, end - start, layout);
             if (FAILED(status)) return LayoutResult(status);
-            count = metrics.lineCount;
+            count = layout.lineCount;
         }
         UINT32 consumed = 0;
         // 次の表示行が新しいページを開始する場合にだけ、開始位置を記録する。
@@ -1434,10 +2122,10 @@ Result Paginate(Document& document)
             consumed += append;
             remaining -= append;
         }
-        start = NextParagraph(document.text, end);
+        start = NextParagraph(text, end);
     }
     // 各ページの開始位置と、そのページに含まれない終了位置を得るため、末尾に EOF を追加する。
-    Cursor end = { static_cast<UINT32>(document.text.size()), 0 };
+    Cursor end = { static_cast<UINT32>(text.size()), 0 };
     boundaries.push_back(end);
     document.font.swap(font);
     document.boundaries.swap(boundaries);

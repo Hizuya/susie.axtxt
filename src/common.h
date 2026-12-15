@@ -45,6 +45,8 @@ struct Settings {
     std::vector<Encoding> priority;
     Encoding encoding;
     int width, height, left, top, right, bottom, fontSize, fontWeight, lineSpacing;
+    bool vertical, tateChuYoko, disableVpal, disableVkna, aozoraRuby, characterWrap;
+    int rubySizePercent;
     DWORD textColor, backgroundColor;
     DWRITE_RENDERING_MODE renderingMode;
     float enhancedContrast, grayscaleContrast, clearTypeLevel, gamma;
@@ -140,12 +142,23 @@ struct MarkdownBlock : MarkdownText {
 };
 
 /// <summary>
+/// ルビに対応する親文字の開始位置と長さ（UTF-16 コード単位）、および読み。位置は Document::rubyText を基準にする。
+/// </summary>
+struct RubySpan {
+    UINT32 start, length;
+    std::wstring reading;
+};
+
+/// <summary>
 /// Susie の呼び出し側に渡した後は変更しない文書データ。
 /// </summary>
 struct Document {
     Settings settings;
     std::wstring text, sourcePath;
     bool markdown = false;
+    // 解析済みの表示用本文とルビの範囲。元の本文は text に保持する。
+    std::wstring rubyText;
+    std::vector<RubySpan> ruby;
     unsigned markdownListDepth = 0;
     unsigned markdownQuoteDepth = 0;
     std::vector<MarkdownBlock> markdownBlocks;
