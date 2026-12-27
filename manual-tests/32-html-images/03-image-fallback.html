@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>HTML の相対画像と代替テキスト</title>
+<style>
+  body { color: #172a3a; font: 17px "Yu Gothic", sans-serif; }
+  h1 { margin: 0 0 12px; font-size: 22px; }
+  p { margin: 12px 0; }
+</style>
+</head>
+<body>
+  <h1>画像の読み込みと代替テキスト</h1>
+  <p>A　相対画像　<img src="assets/./calibration.png" width="48" height="24" alt="画像Aの代替テキスト"></p>
+  <p>B　存在しない画像　<img src="assets/missing.png" alt="画像Bの代替テキスト"></p>
+  <p>C　区切り文字をエスケープしたパス　<img src="assets%2fcalibration.png" alt="画像Cの代替テキスト"></p>
+</body>
+</html>

@@ -10,12 +10,15 @@
 
 namespace axtxt {
 
+// パス指定で開く本文1件の既定上限。INI とメモリー入力1件では固定上限。
+const DWORD kMaxInputBytes = 32 * 1024 * 1024;
+
 /// <summary>
 /// レイアウト処理と Susie の公開関数で共通して使う戻り値。
 /// </summary>
 enum Result {
     Success = 0, Cancelled = 1, Unsupported = 2, InvalidData = 3,
-    OutOfMemory = 4, ReadError = 6, InternalError = 8
+    OutOfMemory = 4, ReadError = 6, InternalError = 8, WriteError = 9
 };
 
 /// <summary>
@@ -50,6 +53,7 @@ struct Settings {
     DWORD textColor, backgroundColor;
     DWRITE_RENDERING_MODE renderingMode;
     float enhancedContrast, grayscaleContrast, clearTypeLevel, gamma;
+    std::wstring htmlDefaultStylesheet, htmlOverrideStylesheet;
     std::wstring pageNumberFormat;
     PageNumberPosition pageNumberPosition;
     int pageNumberFontSize, pageNumberMargin;
@@ -89,6 +93,7 @@ struct MarkdownSpan {
 /// </summary>
 struct MarkdownBitmap {
     UINT width, height;
+    UINT originalWidth, originalHeight;
     std::vector<BYTE> pixels;
 };
 
@@ -153,6 +158,7 @@ struct RubySpan {
 /// Susie の呼び出し側に渡した後は変更しない文書データ。
 /// </summary>
 struct Document {
+    std::shared_ptr<class HtmlDocument> html;
     Settings settings;
     std::wstring text, sourcePath;
     bool markdown = false;
@@ -164,7 +170,7 @@ struct Document {
     std::vector<MarkdownBlock> markdownBlocks;
     std::wstring font;
     std::vector<Cursor> boundaries;
-    DWORD timestamp;
+    ULONG_PTR timestamp;
 };
 
 /// <summary>
@@ -187,12 +193,33 @@ std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path
                                                         size_t remaining);
 
 /// <summary>
+/// 文書から参照できる通常の相対パスに変換する。不正な入力では空文字列を返す。
+/// </summary>
+std::wstring ResourceRelativePath(const std::wstring& value);
+
+/// <summary>
+/// 読み取り専用で開いたハンドルが、通常の文書リソースを指すことを確認する。
+/// </summary>
+/// <param name="file">読み取り専用で開いたハンドル。</param>
+/// <returns>
+/// デバイス、ボリューム、ディレクトリ、代替データストリームを除く通常のファイルなら true。
+/// </returns>
+bool IsDocumentResourceFile(HANDLE file);
+
+/// <summary>
+/// 1文書に保持する、デコード済みの埋め込み画像のバイト数上限。
+/// </summary>
+constexpr size_t kDocumentImageBytes = 128U * 1024 * 1024;
+
+/// <summary>
 /// サイズ上限以内のファイルを読み、未存在かどうかと、必要なら更新日時も返す。
 /// </summary>
 /// <param name="path">読み込むファイルのパス。</param>
 /// <param name="bytes">読み込んだバイト列の格納先。</param>
 /// <param name="missing">ファイルまたは親フォルダーが存在しなかったかを受け取る。</param>
 /// <param name="lastWrite">更新日時の格納先。不要な場合は NULL。</param>
+/// <param name="maxBytes">読み込めるファイルサイズの上限。</param>
+/// <param name="resource">通常の文書リソースであることを、開いたハンドルで検査する場合は true。</param>
 /// <returns>
 /// 成功時は Success、読み込みに失敗した場合は ReadError、サイズが上限を超える場合は InvalidData。
 /// </returns>
@@ -200,7 +227,7 @@ std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path
 /// 更新日時を取得できない場合は、lastWrite の指す値にゼロを設定する。
 /// </remarks>
 Result ReadBytes(const std::wstring& path, std::vector<char>& bytes, bool& missing,
-                 FILETIME* lastWrite = NULL);
+                 FILETIME* lastWrite = NULL, DWORD maxBytes = kMaxInputBytes, bool resource = false);
 /// <summary>
 /// BOM の有無を問わず、INI を UTF-8 で読み取る。
 /// </summary>
@@ -238,6 +265,18 @@ Encoding ParseEncoding(const std::wstring& name);
 /// </summary>
 /// <param name="priority">既定の優先順で置き換えるリスト。</param>
 void DefaultEncodingPriority(std::vector<Encoding>& priority);
+
+/// <summary>
+/// バイト列を同じフォルダーの一時ファイルに書き込み、保存先に移動する。
+/// </summary>
+/// <param name="path">保存先のファイルパス。</param>
+/// <param name="bytes">書き込むバイト列。</param>
+/// <param name="size">書き込むバイト数。</param>
+/// <param name="replace">既存のファイルを置き換える場合は true。</param>
+/// <returns>
+/// 保存に成功した場合は true。
+/// </returns>
+bool WriteBytesAtomically(const std::wstring& path, const void* bytes, DWORD size, bool replace);
 
 /// <summary>
 /// Windows の絶対パスを返す。取得できない場合は空文字列を返す。
@@ -312,7 +351,7 @@ bool UpdateSpiIniValue(std::wstring& text, bool plugin, const std::wstring& key,
 /// SPI の INI を検証したときに検出できるエラー。
 /// </summary>
 enum class SpiIniErrorType {
-    Syntax, PluginValue, DocumentValue, PageDimensions
+    Syntax, PluginValue, DuplicateExtension, DocumentValue, PageDimensions
 };
 
 /// <summary>
@@ -322,43 +361,79 @@ struct SpiIniError {
     SpiIniErrorType type;
     size_t line;
     std::wstring key;
+    std::wstring extension = {};
+    std::wstring conflictingKey = {};
 };
+
+/// <summary>
+/// ファイルの拡張子から判断する文書形式。
+/// </summary>
+enum class DocumentFormat { Unsupported, PlainText, Markdown, Html };
+
+/// <summary>
+/// 公開 API が参照するプラグイン設定。
+/// </summary>
+struct PluginSettings {
+    std::vector<std::wstring> plainTextExtensions = { L"txt" };
+    std::vector<std::wstring> markdownExtensions = { L"md" };
+    std::vector<std::wstring> htmlExtensions = { L"html", L"htm" };
+    bool strictGetFileDestination = false;
+};
+
+/// <summary>
+/// パスの拡張子に対応する文書形式を返す。
+/// </summary>
+DocumentFormat FormatForPath(const PluginSettings& settings, const std::wstring& path);
 
 /// <summary>
 /// SPI の INI の構文、プラグイン設定、既定の文書設定を保存前に検証する。
 /// </summary>
 /// <param name="text">保存予定の INI の本文。</param>
-/// <param name="extensions">有効な拡張子一覧の格納先。</param>
+/// <param name="pluginSettings">検証済みのプラグイン設定の格納先。</param>
 /// <param name="error">検証に失敗した場合のエラー種別と位置の格納先。</param>
 /// <param name="documentSettings">必要に応じて、検証済みの共通文書設定を受け取る。</param>
 /// <returns>
 /// 設定が有効であれば true。
 /// </returns>
-bool ValidateSpiIni(const std::wstring& text, std::vector<std::wstring>& extensions,
+bool ValidateSpiIni(const std::wstring& text, PluginSettings& pluginSettings,
                     SpiIniError& error, Settings* documentSettings = NULL);
 
 /// <summary>
-/// SPI の Plugin セクションから拡張子一覧を取得する。
+/// SPI の Plugin セクションから公開 API に適用する設定を取得する。
 /// </summary>
 /// <param name="spiIniPath">SPI と同名の INI ファイルのパス。</param>
-/// <param name="extensions">拡張子一覧の格納先。Extensions キーがない場合は既存の値を保持する。</param>
+/// <param name="settings">プラグイン設定の格納先。省略された拡張子設定には旧設定または既定値を使う。</param>
 /// <returns>
 /// 成功時は Success、INI を読めない場合や値が不正な場合は対応するエラー。
 /// </returns>
-Result ReadRegisteredExtensions(const std::wstring& spiIniPath, std::vector<std::wstring>& extensions);
+Result ReadPluginSettings(const std::wstring& spiIniPath, PluginSettings& settings);
+/// <summary>
+/// SPI の INI で指定するファイル入力とメモリー書庫の上限。
+/// </summary>
+struct InputLimits {
+    DWORD fileBytes = kMaxInputBytes;
+    size_t memoryArchiveCount = 8;
+    ULONGLONG memoryArchiveBytes = kMaxInputBytes;
+};
+
 /// <summary>
 /// 文書に適用する設定を読み込んで検証する。
 /// </summary>
 /// <param name="spiIniPath">SPI と同名の INI ファイルのパス。</param>
-/// <param name="documentPath">開く文書のパス。</param>
+/// <param name="documentPath">開く文書のパス。メモリー入力では空文字列。</param>
 /// <param name="settings">検証が完了した設定の格納先。失敗時は既存の値を保持する。</param>
+/// <param name="inputLimits">必要に応じて、入力形式に対応する上限を受け取る。</param>
+/// <param name="format">文書形式。HTML の場合は追加 CSS のパスも解決する。</param>
 /// <returns>
 /// 成功時は Success、INI を読めない場合や設定が不正な場合は対応するエラー。
 /// </returns>
 /// <remarks>
-/// ファイル別、フォルダー、SPI の順に、キーごとに最初に見つかった値を採用する。
+/// パス指定ではファイル別、文書のフォルダー、近い親フォルダー、SPI の順で文書設定を優先する。
+/// メモリー入力では SPI の共通文書設定を使う。入力の上限は SPI の INI で取得する。
 /// </remarks>
-Result ReadDocumentSettings(const std::wstring& spiIniPath, const std::wstring& documentPath, Settings& settings);
+Result ReadDocumentSettings(const std::wstring& spiIniPath, const std::wstring& documentPath,
+                            Settings& settings, InputLimits* inputLimits = NULL,
+                            DocumentFormat format = DocumentFormat::PlainText);
 
 /// <summary>
 /// 文書のページ境界を計算する。

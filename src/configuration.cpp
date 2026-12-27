@@ -2,11 +2,15 @@
 #include "resource.h"
 #include <commctrl.h>
 #include <commdlg.h>
+#include <shlwapi.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <float.h>
 #include <locale.h>
 #include <wrl/client.h>
-#include <objbase.h>
 #include <cstring>
+#include <filesystem>
+#include <memory>
 #include <cwchar>
 #include <new>
 #include <stdexcept>
@@ -94,6 +98,7 @@ struct Field {
     bool checkBox; // チェックありは INI の On として扱う。
     UINT checkBoxCaption; // チェックボックスの左側の見出し。欄を共有するときは先頭だけに指定する。
     bool verticalOnly; // 横書きの間は値を保持して操作だけを無効にする。
+    UINT unit; // 数値入力欄の右に表示する単位。
 };
 
 /// <summary>
@@ -109,9 +114,19 @@ struct Page {
 /// SPI にだけ適用するプラグイン設定。
 /// </summary>
 const Field pluginFields[] = {
-    { L"Extensions", IDS_AXTXT_LABEL_EXTENSIONS, L"txt,md" },
+    { L"PlainTextExtensions", IDS_AXTXT_LABEL_PLAIN_TEXT_EXTENSIONS, L"txt" },
+    { L"MarkdownExtensions", IDS_AXTXT_LABEL_MARKDOWN_EXTENSIONS, L"md" },
+    { L"HtmlExtensions", IDS_AXTXT_LABEL_HTML_EXTENSIONS, L"html,htm" },
     { L"FileIniExtension", IDS_AXTXT_LABEL_FILE_INI_EXTENSION, L".axtxt" },
-    { L"FolderIniExtension", IDS_AXTXT_LABEL_FOLDER_INI_EXTENSION, L".axtxt" }
+    { L"FolderIniExtension", IDS_AXTXT_LABEL_FOLDER_INI_EXTENSION, L".axtxt" },
+    { L"MaxFileInputMiB", IDS_AXTXT_LABEL_MAX_FILE_INPUT, L"32", NULL, NULL, 0, NULL,
+      false, 0, false, IDS_AXTXT_UNIT_MIB },
+    { L"MaxMemoryArchiveCount", IDS_AXTXT_LABEL_MAX_MEMORY_ARCHIVE_COUNT, L"8", NULL, NULL, 0, NULL,
+      false, 0, false, IDS_AXTXT_UNIT_ARCHIVES },
+    { L"MaxMemoryArchiveTotalMiB", IDS_AXTXT_LABEL_MAX_MEMORY_ARCHIVE_TOTAL, L"32", NULL, NULL, 0, NULL,
+      false, 0, false, IDS_AXTXT_UNIT_MIB },
+    { L"StrictGetFileDestination", IDS_AXTXT_CHECK_STRICT_GET_FILE_DESTINATION, L"Off", NULL, NULL, 0, NULL, true,
+      IDS_AXTXT_LABEL_PLUGIN_BEHAVIOR }
 };
 
 /// <summary>
@@ -165,6 +180,14 @@ const Field renderingFields[] = {
 };
 
 /// <summary>
+/// HTML の初期スタイルと上書きスタイルの設定。
+/// </summary>
+const Field htmlFields[] = {
+    { L"HtmlDefaultStylesheet", IDS_AXTXT_LABEL_HTML_DEFAULT_CSS, L"", NULL, NULL, IDS_AXTXT_BROWSE_CSS },
+    { L"HtmlOverrideStylesheet", IDS_AXTXT_LABEL_HTML_OVERRIDE_CSS, L"", NULL, NULL, IDS_AXTXT_BROWSE_CSS },
+};
+
+/// <summary>
 /// ページ番号の位置、書式、文字サイズ、間隔の設定。
 /// </summary>
 const Field numberFields[] = {
@@ -182,6 +205,7 @@ const Page pages[] = {
     { IDS_AXTXT_TAB_ENCODING, encodingFields, _countof(encodingFields) },
     { IDS_AXTXT_TAB_PAGE, layoutFields, _countof(layoutFields) },
     { IDS_AXTXT_TAB_BODY, bodyFields, _countof(bodyFields) },
+    { IDS_AXTXT_TAB_HTML, htmlFields, _countof(htmlFields) },
     { IDS_AXTXT_TAB_RENDERING, renderingFields, _countof(renderingFields) },
     { IDS_AXTXT_TAB_PAGE_NUMBER, numberFields, _countof(numberFields) },
     { IDS_AXTXT_TAB_INI_TEXT, NULL, 0 }
@@ -203,8 +227,10 @@ const int maxIniBytes = 32 * 1024 * 1024;
 struct Editor {
     HINSTANCE module;
     std::wstring path;
-    std::vector<std::wstring> extensions;
+    PluginSettings pluginSettings;
     bool missing;
+    bool tabSupportsVisualStyles;
+    std::unique_ptr<std::remove_pointer_t<HBRUSH>, decltype(&DeleteObject)> tabBackground { nullptr, DeleteObject };
     std::vector<char> original;
     std::wstring draft;
     std::wstring initialDraft;
@@ -521,6 +547,66 @@ void UpdateVerticalControls(const Editor& editor)
 }
 
 /// <summary>
+/// 開いた CSS ファイルを INI のフォルダーからの相対パスに変換する。
+/// </summary>
+std::wstring StylesheetRelativeName(const std::wstring& iniPath, const std::wstring& selected)
+{
+    const auto base = std::filesystem::path(iniPath).parent_path();
+    const std::filesystem::path file(selected);
+    if (!base.is_absolute() || !file.is_absolute() ||
+        !Equal(base.root_name().native(), file.root_name().native())) return {};
+    const auto folders = base.relative_path();
+    const auto components = file.relative_path();
+    auto from = folders.begin();
+    auto to = components.begin();
+    while (from != folders.end() && to != components.end() && Equal(from->native(), to->native())) {
+        ++from;
+        ++to;
+    }
+
+    std::filesystem::path relative;
+    for (; from != folders.end(); ++from) relative /= L"..";
+    for (; to != components.end(); ++to) relative /= *to;
+    if (relative.empty() || !Equal(FullPath((base / relative).native()), FullPath(selected))) return {};
+
+    // INI は値の先頭の空白を取り除くため、必要なら現在のフォルダーを明示する。
+    std::wstring encoded = relative.native().front() == L' ' ? L".\\" : L"";
+    for (wchar_t c : relative.native()) {
+        if (c == L'%') encoded += L"%25";
+        else if (c == L'/') encoded += L'\\';
+        else encoded += c;
+    }
+    return ResourceRelativePath(encoded).empty() ? std::wstring() : encoded;
+}
+
+/// <summary>
+/// CSS を選択し、選択先が相対パスで指定できるときに編集欄へ入力する。
+/// </summary>
+void PickStylesheet(HWND owner, const Editor& editor, HWND input)
+{
+    const auto directory = std::filesystem::path(editor.path).parent_path();
+    const std::wstring title = LoadSpiString(editor.module, IDS_AXTXT_PICK_CSS_TITLE);
+    std::vector<wchar_t> path(32768);
+    OPENFILENAMEW options = {};
+    options.lStructSize = sizeof(options);
+    options.hwndOwner = owner;
+    options.lpstrFilter = L"CSS (*.css)\0*.css\0";
+    options.lpstrFile = path.data();
+    options.nMaxFile = static_cast<DWORD>(path.size());
+    options.lpstrInitialDir = directory.c_str();
+    options.lpstrTitle = title.c_str();
+    options.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&options)) return;
+
+    const std::wstring relative = StylesheetRelativeName(editor.path, path.data());
+    if (relative.empty()) {
+        ShowSettingsMessage(owner, editor.module, IDS_AXTXT_CSS_RELATIVE_ERROR, MB_ICONWARNING);
+        return;
+    }
+    SetWindowTextW(input, relative.c_str());
+}
+
+/// <summary>
 /// タブに応じた編集欄と説明を表示する。
 /// </summary>
 /// <param name="dialog">設定ダイアログ。</param>
@@ -561,10 +647,13 @@ void ShowPage(HWND dialog, Editor& editor, int index)
         return;
     }
 
+    // プラグインタブでは上限の長い見出しが入る幅を取る。
+    const int inputLeft = index == 0 ? 160 : 129;
+    const bool htmlPage = page.title == IDS_AXTXT_TAB_HTML;
     for (size_t i = 0; i < page.count; ++i) {
         const Field& field = page.fields[i];
-        const int top = 50 + static_cast<int>(i) * 18;
-        const RECT label = { 15, top + 2, 128, top + 15 };
+        const int top = 50 + static_cast<int>(i) * (htmlPage ? 34 : 18) + (index == 0 && i >= 3 ? 18 : 0);
+        const RECT label = { 15, top + 2, inputLeft - 1, top + 15 };
         const std::wstring labelText = LoadSpiString(editor.module, field.label);
         if (!field.checkBox || field.checkBoxCaption) {
             const std::wstring caption = field.checkBox
@@ -572,7 +661,9 @@ void ShowPage(HWND dialog, Editor& editor, int index)
             AddControl(dialog, editor, L"STATIC", caption.c_str(), SS_LEFT, false, label,
                        IDC_AXTXT_LABEL_FIRST + static_cast<int>(i));
         }
-        const RECT bounds = { 129, top, field.picker ? 307 : 379, top + (field.choices ? 105 : 14) };
+        const int inputRight = field.picker ? 307 : 379;
+        const RECT bounds = { inputLeft, top, field.unit ? inputLeft + 64 : inputRight,
+                              top + (field.choices ? 105 : 14) };
         const int id = IDC_AXTXT_FIELD_FIRST + static_cast<int>(i);
         if (field.checkBox) {
             HWND input = AddControl(dialog, editor, L"BUTTON", labelText.c_str(),
@@ -600,11 +691,18 @@ void ShowPage(HWND dialog, Editor& editor, int index)
             }
             if (field.displayChoices) SendMessageW(input, CB_SETCURSEL, static_cast<WPARAM>(selection), 0);
         } else {
-            input = AddControl(dialog, editor, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, true, bounds, id);
+            const DWORD style = WS_TABSTOP | ES_AUTOHSCROLL | (field.unit ? ES_NUMBER : 0);
+            input = AddControl(dialog, editor, L"EDIT", L"", style, true, bounds, id);
             SendMessageW(input, EM_SETLIMITTEXT, maxIniBytes, 0);
         }
         if (!field.displayChoices) SetWindowTextW(input, editor.initialValues[i].c_str());
         editor.inputs.push_back(input);
+        if (field.unit) {
+            const RECT unit = { bounds.right + 5, label.top, bounds.right + 46, label.bottom };
+            const std::wstring caption = LoadSpiString(editor.module, field.unit);
+            AddControl(dialog, editor, L"STATIC", caption.c_str(), SS_LEFT, false, unit,
+                       IDC_AXTXT_UNIT_FIRST + static_cast<int>(i));
+        }
         if (field.spin) {
             const RECT arrows = { 366, top, 379, top + 14 };
             HWND spin = AddControl(dialog, editor, UPDOWN_CLASSW, L"", UDS_ALIGNRIGHT | UDS_ARROWKEYS,
@@ -618,9 +716,25 @@ void ShowPage(HWND dialog, Editor& editor, int index)
             AddControl(dialog, editor, L"BUTTON", title.c_str(), WS_TABSTOP | BS_PUSHBUTTON, false,
                        button, IDC_AXTXT_PICK_FIRST + static_cast<int>(i));
         }
+        if (htmlPage) {
+            const RECT noteBounds = { inputLeft, top + 17, 379, top + 30 };
+            const UINT note = i == 0 ? IDS_AXTXT_NOTE_HTML_DEFAULT_CSS : IDS_AXTXT_NOTE_HTML_OVERRIDE_CSS;
+            const std::wstring caption = LoadSpiString(editor.module, note);
+            AddControl(dialog, editor, L"STATIC", caption.c_str(), SS_LEFT, false, noteBounds,
+                       IDC_AXTXT_HTML_NOTE_FIRST + static_cast<int>(i));
+        }
     }
     UpdateRubySizeControls(dialog, editor);
     UpdateVerticalControls(editor);
+    if (index == 0) {
+        const RECT bounds = { 15, 105, 379, 119 };
+        const std::wstring hint = LoadSpiString(editor.module, IDS_AXTXT_HINT_EXTENSIONS);
+        AddControl(dialog, editor, L"STATIC", hint.c_str(), SS_LEFT, false, bounds, IDC_AXTXT_EXTENSION_HINT);
+    } else if (htmlPage) {
+        const RECT bounds = { inputLeft, 121, 379, 147 };
+        const std::wstring hint = LoadSpiString(editor.module, IDS_AXTXT_HINT_HTML);
+        AddControl(dialog, editor, L"STATIC", hint.c_str(), SS_LEFT, false, bounds, IDC_AXTXT_HTML_HINT);
+    }
     const UINT hint = index == 0 ? IDS_AXTXT_HINT_PLUGIN : IDS_AXTXT_HINT_DOCUMENT;
     SetDlgItemTextW(dialog, IDC_AXTXT_HINT, LoadSpiString(editor.module, hint).c_str());
 }
@@ -701,22 +815,8 @@ bool SaveDraft(HWND dialog, const Editor& editor)
         return false;
     }
 
-    GUID id;
-    wchar_t suffix[40];
-    if (SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, suffix, _countof(suffix))) {
-        const std::wstring temporary = editor.path + L"." + suffix + L".tmp";
-        HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (file != INVALID_HANDLE_VALUE) {
-            const DWORD size = static_cast<DWORD>(bytes.size());
-            DWORD written = 0;
-            const BOOL saved = WriteFile(file, bytes.data(), size, &written, NULL) &&
-                written == size && FlushFileBuffers(file);
-            CloseHandle(file);
-            if (saved && MoveFileExW(temporary.c_str(), editor.path.c_str(),
-                MOVEFILE_WRITE_THROUGH | (editor.missing ? 0 : MOVEFILE_REPLACE_EXISTING))) return true;
-            DeleteFileW(temporary.c_str());
-        }
-    }
+    if (WriteBytesAtomically(editor.path, bytes.data(), static_cast<DWORD>(bytes.size()), !editor.missing))
+        return true;
     ShowSettingsMessage(dialog, editor.module, IDS_AXTXT_INI_WRITE_ERROR, MB_ICONERROR);
     return false;
 }
@@ -724,12 +824,12 @@ bool SaveDraft(HWND dialog, const Editor& editor)
 /// <summary>
 /// 現在のタブを取り込み、保存とプレビューで共通の設定エラーを表示する。
 /// </summary>
-bool ValidateDraft(HWND dialog, Editor& editor, std::vector<std::wstring>& extensions,
+bool ValidateDraft(HWND dialog, Editor& editor, PluginSettings& pluginSettings,
                    Settings* settings = NULL)
 {
     CapturePage(editor);
     SpiIniError error = {};
-    if (ValidateSpiIni(editor.draft, extensions, error, settings)) return true;
+    if (ValidateSpiIni(editor.draft, pluginSettings, error, settings)) return true;
     switch (error.type) {
     case SpiIniErrorType::Syntax:
         ShowSettingsMessage(dialog, editor.module, IDS_AXTXT_INI_SYNTAX_ERROR, MB_ICONWARNING,
@@ -738,6 +838,19 @@ bool ValidateDraft(HWND dialog, Editor& editor, std::vector<std::wstring>& exten
     case SpiIniErrorType::PluginValue:
         ShowSettingsMessage(dialog, editor.module, IDS_AXTXT_INI_PLUGIN_VALUE, MB_ICONWARNING, error.key);
         break;
+    case SpiIniErrorType::DuplicateExtension: {
+        std::wstring detail = error.extension + L"（";
+        bool first = true;
+        for (const auto& field : pluginFields) {
+            if (!Equal(field.key, error.key) && !Equal(field.key, error.conflictingKey)) continue;
+            if (!first) detail += L"、";
+            detail += LoadSpiString(editor.module, field.label);
+            first = false;
+        }
+        detail += L"）";
+        ShowSettingsMessage(dialog, editor.module, IDS_AXTXT_INI_DUPLICATE_EXTENSION, MB_ICONWARNING, detail);
+        break;
+    }
     case SpiIniErrorType::DocumentValue:
         ShowSettingsMessage(dialog, editor.module, IDS_AXTXT_INI_DOCUMENT_VALUE, MB_ICONWARNING, error.key);
         break;
@@ -749,50 +862,82 @@ bool ValidateDraft(HWND dialog, Editor& editor, std::vector<std::wstring>& exten
 }
 
 /// <summary>
-/// 現在の編集内容を検証して保存し、保存した設定の拡張子一覧を返す。
+/// 現在の編集内容を検証して保存し、保存したプラグイン設定を返す。
 /// </summary>
 void Accept(HWND dialog, Editor& editor)
 {
-    std::vector<std::wstring> extensions;
-    if (!ValidateDraft(dialog, editor, extensions)) return;
-    if (!editor.missing && editor.draft == editor.initialDraft) {
-        EndDialog(dialog, Success);
-        return;
-    }
-    if (SaveDraft(dialog, editor)) {
-        editor.extensions.swap(extensions);
+    PluginSettings pluginSettings;
+    if (!ValidateDraft(dialog, editor, pluginSettings)) return;
+    if ((!editor.missing && editor.draft == editor.initialDraft) || SaveDraft(dialog, editor)) {
+        editor.pluginSettings = std::move(pluginSettings);
         EndDialog(dialog, Success);
     }
 }
 
 /// <summary>
-/// ラベルやチェックボックスの範囲にタブの下地を描き、文字を透明背景で重ねる。
+/// 実際にタブを実装しているコモンコントロールが視覚スタイルに対応するかを調べる。
 /// </summary>
-/// <param name="tabs">背景を描画するタブコントロール。</param>
-/// <param name="control">描画対象のコントロール。</param>
-/// <param name="dc">コントロールの描画先。</param>
-/// <returns>
-/// 描いた下地を上書きしないブラシ。
-/// </returns>
-HBRUSH PaintTabBackground(HWND tabs, HWND control, HDC dc)
+bool TabSupportsVisualStyles(HWND tabs)
 {
-    const int saved = SaveDC(dc);
-    if (!saved) return GetSysColorBrush(COLOR_BTNFACE);
+    const auto module = reinterpret_cast<HMODULE>(GetClassLongPtrW(tabs, GCLP_HMODULE));
+    if (!module) return false;
 
-    RECT bounds = {};
-    GetClientRect(control, &bounds);
-    IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    const auto getVersion = reinterpret_cast<DLLGETVERSIONPROC>(
+        reinterpret_cast<void*>(GetProcAddress(module, "DllGetVersion")));
+    DLLVERSIONINFO version = { sizeof(version) };
+    return getVersion && SUCCEEDED(getVersion(&version)) && version.dwMajorVersion >= 6;
+}
 
-    // コントロールの描画先をタブの座標に合わせて、同じ背景を切り出す。
-    POINT origin = {};
+/// <summary>
+/// タブの表示領域と同じ大きさの背景をブラシにする。
+/// </summary>
+HBRUSH CreateTabBackgroundBrush(HWND tabs, HDC dc, int width, int height)
+{
+    if (width <= 0 || height <= 0) return NULL;
+
+    const HTHEME theme = OpenThemeData(tabs, L"TAB");
+    if (!theme) return NULL;
+
+    const HDC buffer = CreateCompatibleDC(dc);
+    const HBITMAP bitmap = buffer ? CreateCompatibleBitmap(dc, width, height) : NULL;
+    HBRUSH brush = NULL;
+    if (bitmap) {
+        const HGDIOBJ previous = SelectObject(buffer, bitmap);
+        if (previous) {
+            const RECT bounds = { 0, 0, width, height };
+            FillRect(buffer, &bounds, GetSysColorBrush(COLOR_BTNFACE));
+            if (SUCCEEDED(DrawThemeBackground(theme, buffer, TABP_BODY, 0, &bounds, NULL))) {
+                brush = CreatePatternBrush(bitmap);
+            }
+            SelectObject(buffer, previous);
+        }
+        DeleteObject(bitmap);
+    }
+    if (buffer) DeleteDC(buffer);
+    CloseThemeData(theme);
+    return brush;
+}
+
+/// <summary>
+/// タブの背景に位置を合わせたブラシを返し、文字の描画をコントロールに任せる。
+/// </summary>
+HBRUSH TabBackgroundBrush(HWND tabs, HWND control, HDC dc, Editor& editor)
+{
+    RECT pane = {};
+    GetClientRect(tabs, &pane);
+    TabCtrl_AdjustRect(tabs, FALSE, &pane);
+    if (!editor.tabBackground) {
+        editor.tabBackground.reset(CreateTabBackgroundBrush(tabs, dc, pane.right - pane.left, pane.bottom - pane.top));
+        if (!editor.tabBackground) return NULL;
+    }
+
+    POINT origin = { pane.left, pane.top };
     MapWindowPoints(tabs, control, &origin, 1);
-    OffsetViewportOrgEx(dc, origin.x, origin.y, NULL);
-    SendMessageW(tabs, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
-    RestoreDC(dc, saved);
-
+    LPtoDP(dc, &origin, 1);
+    SetBrushOrgEx(dc, origin.x, origin.y, NULL);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, GetSysColor(IsWindowEnabled(control) ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
-    return static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
+    return editor.tabBackground.get();
 }
 
 /// <summary>
@@ -847,6 +992,7 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
             SetWindowTextW(dialog, LoadSpiString(editor.module, IDS_AXTXT_SETTINGS_TITLE).c_str());
             SetDlgItemTextW(dialog, IDC_AXTXT_INI_PATH, editor.path.c_str());
             HWND tabs = GetDlgItem(dialog, IDC_AXTXT_TABS);
+            editor.tabSupportsVisualStyles = TabSupportsVisualStyles(tabs);
             for (int i = 0; i < static_cast<int>(_countof(pages)); ++i) {
                 TCITEMW item = {};
                 item.mask = TCIF_TEXT;
@@ -862,16 +1008,24 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
         Editor* editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(dialog, DWLP_USER));
         if (!editor) return FALSE;
         const Page& page = pages[editor->active];
-        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORBTN) {
+        if (message == WM_THEMECHANGED || message == WM_SYSCOLORCHANGE || message == WM_SIZE) {
+            editor->tabBackground.reset();
+        }
+        // クラシック表示では Windows 標準のブラシを使う。
+        if (editor->tabSupportsVisualStyles && (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORBTN)) {
             const HWND control = reinterpret_cast<HWND>(context);
             const int id = GetDlgCtrlID(control);
             const int field = id - IDC_AXTXT_FIELD_FIRST;
             const bool checkBox = field >= 0 && field < static_cast<int>(page.count) && page.fields[field].checkBox;
             const bool label = id >= IDC_AXTXT_LABEL_FIRST &&
                 id < IDC_AXTXT_LABEL_FIRST + static_cast<int>(page.count);
-            if (checkBox || label) {
+            const bool unit = id >= IDC_AXTXT_UNIT_FIRST &&
+                id < IDC_AXTXT_UNIT_FIRST + static_cast<int>(page.count);
+            const bool htmlNote = page.title == IDS_AXTXT_TAB_HTML && (id == IDC_AXTXT_HTML_HINT ||
+                (id >= IDC_AXTXT_HTML_NOTE_FIRST && id < IDC_AXTXT_HTML_NOTE_FIRST + static_cast<int>(page.count)));
+            if (checkBox || label || unit || htmlNote || id == IDC_AXTXT_EXTENSION_HINT) {
                 return reinterpret_cast<INT_PTR>(
-                    PaintTabBackground(GetDlgItem(dialog, IDC_AXTXT_TABS), control, reinterpret_cast<HDC>(parameter)));
+                    TabBackgroundBrush(GetDlgItem(dialog, IDC_AXTXT_TABS), control, reinterpret_cast<HDC>(parameter), *editor));
             }
         }
         if (message == WM_NOTIFY && parameter == IDC_AXTXT_TABS &&
@@ -907,6 +1061,7 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
             const size_t index = LOWORD(parameter) - IDC_AXTXT_PICK_FIRST;
             const Field& field = page.fields[index];
             if (field.picker == IDS_AXTXT_PICK_COLOR) PickColor(dialog, *editor, field, editor->inputs[index]);
+            if (field.picker == IDS_AXTXT_BROWSE_CSS) PickStylesheet(dialog, *editor, editor->inputs[index]);
             if (field.picker == IDS_AXTXT_PICK_FONT) {
                 // 本文タブの先頭3欄（フォント候補、サイズ、太さ）に選択結果を反映する。
                 PickFont(dialog, editor->inputs[0], editor->inputs[1], editor->inputs[2]);
@@ -914,9 +1069,9 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
             return TRUE;
         }
         if (message == WM_COMMAND && LOWORD(parameter) == IDC_AXTXT_PREVIEW) {
-            std::vector<std::wstring> extensions;
+            PluginSettings pluginSettings;
             Settings settings;
-            if (ValidateDraft(dialog, *editor, extensions, &settings) &&
+            if (ValidateDraft(dialog, *editor, pluginSettings, &settings) &&
                 ShowDocumentPreview(editor->module, dialog, settings) != Success) {
                 ShowSettingsMessage(dialog, editor->module, IDS_AXTXT_PREVIEW_ERROR, MB_ICONERROR);
             }
@@ -943,7 +1098,7 @@ INT_PTR CALLBACK SettingsDialog(HWND dialog, UINT message, WPARAM parameter, LPA
 }
 
 Result EditSpiConfiguration(HINSTANCE module, HWND parent, const std::wstring& path,
-                            std::vector<std::wstring>& extensions)
+                            PluginSettings& pluginSettings)
 {
     if (path.empty()) return ReadError;
     Editor editor = {};
@@ -961,7 +1116,7 @@ Result EditSpiConfiguration(HINSTANCE module, HWND parent, const std::wstring& p
     if (!InitCommonControlsEx(&controls)) return InternalError;
     const INT_PTR result = DialogBoxParamW(module, MAKEINTRESOURCEW(IDD_AXTXT_SETTINGS), parent,
         SettingsDialog, reinterpret_cast<LPARAM>(&editor));
-    if (result == Success) extensions.swap(editor.extensions);
+    if (result == Success) pluginSettings = std::move(editor.pluginSettings);
     return result == -1 ? InternalError : static_cast<Result>(result);
 }
 

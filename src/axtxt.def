@@ -5,3 +5,8 @@ EXPORTS
     GetFileInfo=_GetFileInfo@20
     GetFile=_GetFile@24
     ConfigurationDlg=_ConfigurationDlg@8
+    GetPluginInfoW=_GetPluginInfoW@12
+    IsSupportedW=_IsSupportedW@8
+    GetArchiveInfoW=_GetArchiveInfoW@16
+    GetFileInfoW=_GetFileInfoW@20
+    GetFileW=_GetFileW@24

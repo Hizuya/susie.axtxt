@@ -2,9 +2,6 @@
     "version": "2.0.0",
     "options": {
         "cwd": "${workspaceFolder}\\src",
-        "env": {
-            "AXTXT_VCVARSALL": "${env:ProgramFiles(x86)}\\Microsoft Visual Studio 12.0\\VC\\vcvarsall.bat"
-        },
         "shell": {
             "executable": "${env:ComSpec}",
             "args": [
@@ -15,9 +12,9 @@
     },
     "tasks": [
         {
-            "label": "AXTXT: Build (VS2013 x86)",
+            "label": "AXTXT: Build (VS2026 x86)",
             "type": "shell",
-            "command": "call \"%AXTXT_VCVARSALL%\" x86 && nmake /nologo",
+            "command": "call ..\\.vscode\\build.cmd x86",
             "group": {
                 "kind": "build",
                 "isDefault": true
@@ -25,9 +22,23 @@
             "problemMatcher": "$msCompile"
         },
         {
-            "label": "AXTXT: Test (VS2013 x86)",
+            "label": "AXTXT: Test (VS2026 x86)",
             "type": "shell",
-            "command": "call \"%AXTXT_VCVARSALL%\" x86 && nmake /nologo test",
+            "command": "call ..\\.vscode\\build.cmd x86 test",
+            "group": "test",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "AXTXT: Build (VS2026 x64)",
+            "type": "shell",
+            "command": "call ..\\.vscode\\build.cmd x64",
+            "group": "build",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "AXTXT: Test (VS2026 x64)",
+            "type": "shell",
+            "command": "call ..\\.vscode\\build.cmd x64 test",
             "group": "test",
             "problemMatcher": "$msCompile"
         }

@@ -2,7 +2,7 @@
 
 ## Git
 
-- ソースとテスト、配布用 INI、共有する VS Code の設定を追跡します。`bin/`、`obj/`、`out/` は生成物のため [.gitignore](../.gitignore) で除外しています。
+- ソースとテスト、配布用 INI、共有する VS Code の設定を追跡します。`bin/`、`obj/`、`out/`、`dist/` は生成物のため [.gitignore](../.gitignore) で除外しています。
 - [.gitattributes](../.gitattributes) で、手動テストの入力を改行変換対象外にしています。混在改行、BOM の有無、各文字コードの入力をバイト単位で保存するためです。
 - ソース、配布用 INI、Makefile などの作業ツリーでの改行は CRLF に揃えています。`src/axtxt.rc` は UTF-16LE の BOM と改行を含め、バイト単位で保持します。`.vscode/` の JSON は LF です。
 
@@ -11,8 +11,8 @@
 | 設定 | 内容 |
 | --- | --- |
 | [エディター設定](../.vscode/settings.json) | C/C++ と PowerShell は UTF-8 BOM 付き、Makefile は Shift-JIS 系の設定とタブ入力。 |
-| [C/C++ IntelliSense 設定](../.vscode/c_cpp_properties.json) | VS2013 x86 と Windows SDK 8.1 を参照。インストールルートは Windows の環境変数 `ProgramFiles(x86)` で指定。 |
-| [タスク定義](../.vscode/tasks.json) | VS2013 の x86 環境を初期化し、`src/` で NMAKE を実行。 |
+| [C/C++ IntelliSense 設定](../.vscode/c_cpp_properties.json) | `Win32` と `x64` を選択可能。MSVC と Windows SDK の場所は C/C++ 拡張機能が検出。 |
+| [タスク定義](../.vscode/tasks.json) | `vswhere` で VS2026 を探し、x86 または x64 環境を初期化して `src/` で NMAKE を実行。 |
 
 `src/Makefile` は CP932 で保存します。各レシピの先頭にはタブを使います。手動テストの入力を編集するときは、そのファイルの文字コード、BOM、改行を確認して保存します。
 
@@ -26,9 +26,13 @@
 
 ## MD4C
 
-[公式 MD4C リポジトリ](https://github.com/mity/md4c)を `src/vendor/md4c/` に Git サブモジュールとして配置し、タグ `v0.6.0` のコミットに固定しています。取得先は [.gitmodules](../.gitmodules) に記録し、AXTXT はサブモジュールのコミットを管理します。取得方法は [ビルド手順](build-and-test.md#md4c-を取得する)を参照してください。MD4C を更新する際は対象タグのコミットをチェックアウトし、AXTXT でビルドとテストを行ってからサブモジュールの参照をステージします。
+[公式 MD4C リポジトリ](https://github.com/mity/md4c)を `src/vendor/md4c/` に Git サブモジュールとして配置し、タグ `v0.6.0` のコミットに固定しています。取得先は [.gitmodules](../.gitmodules) に記録し、AXTXT はサブモジュールのコミットを管理します。取得方法は [ビルド手順](build-and-test.md#md4c-と-litehtml-を取得する)を参照してください。MD4C を更新する際は対象タグのコミットをチェックアウトし、AXTXT でビルドとテストを行ってからサブモジュールの参照をステージします。
 
-NMAKE は MD4C を C としてコンパイルし、`MD4C_USE_UTF16` をパーサーと AXTXT の呼び出し側で定義します。`md4c.c` には VS2013 の C コンパイラ向けに `inline=__inline` を指定します。MD4C と文字参照テーブルは `/W3 /WX`、AXTXT は `/W4 /WX` でビルドします。
+NMAKE は MD4C を C11、AXTXT とユニットテストを C++17 としてコンパイルします。`MD4C_USE_UTF16` はパーサーと AXTXT の呼び出し側で定義します。MD4C と文字参照テーブルは `/W3 /WX`、AXTXT は `/W4 /WX` でビルドします。
+
+## litehtml
+
+[litehtml v0.10](https://github.com/litehtml/litehtml/releases/tag/v0.10) を src/vendor/litehtml/ の Git サブモジュールに固定しています。NMAKE は公式 CMake のソース一覧を基に litehtml と同梱の Gumbo を静的リンクします。更新時には `src/litehtml.mak` のソース一覧も見直します。設定された初期 CSS は組み込みスタイルと同じ段階で登録します。上書き CSS は `HtmlRoot` が HTML 側のスタイルシート登録後に追加します。litehtml を更新するときは、これらの適用順と初期 CSS の `@media print` が保たれることをスモークテストで確認します。
 
 ## C++ のドキュメントコメント
 

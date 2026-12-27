@@ -1,4 +1,5 @@
 ﻿#include "layout.h"
+#include "html.h"
 #include <d2d1.h>
 #include <dwrite_2.h>
 #include <wrl/client.h>
@@ -175,41 +176,6 @@ void PrepareRubyText(Document& document)
 const std::wstring& PlainText(const Document& document)
 {
     return document.settings.aozoraRuby ? document.rubyText : document.text;
-}
-
-/// <summary>
-/// 解決済みのハンドルが通常のファイルを指すことを確かめる。
-/// </summary>
-/// <param name="file">読み取り専用で開いたハンドル。</param>
-/// <returns>デバイス、ボリューム、ディレクトリ、代替データストリームを除く通常のファイルなら true。</returns>
-bool IsImageFile(HANDLE file)
-{
-    FILE_STANDARD_INFO info = {};
-    if (GetFileType(file) != FILE_TYPE_DISK ||
-        !GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) || info.Directory)
-        return false;
-
-    const DWORD modes[] = { VOLUME_NAME_DOS, VOLUME_NAME_GUID };
-    for (size_t i = 0; i < _countof(modes); ++i) {
-        const DWORD length = GetFinalPathNameByHandleW(file, NULL, 0, modes[i]);
-        if (!length) continue;
-        std::wstring path(length, L'\0');
-        const DWORD copied = GetFinalPathNameByHandleW(file, &path[0], length, modes[i]);
-        if (!copied || copied >= length) continue;
-        path.resize(copied);
-        size_t root = std::wstring::npos;
-        if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
-            const size_t server = path.find(L'\\', 8);
-            if (server != std::wstring::npos) root = path.find(L'\\', server + 1);
-        } else if (path.compare(0, 11, L"\\\\?\\Volume{") == 0) {
-            root = path.find(L'\\', 11);
-        } else if (path.size() > 6 && path.compare(0, 4, L"\\\\?\\") == 0 && path[5] == L':' && path[6] == L'\\') {
-            root = 6;
-        }
-        if (root != std::wstring::npos && root + 1 < path.size() && path.back() != L'\\' &&
-            path.find(L':', root + 1) == std::wstring::npos) return true;
-    }
-    return false;
 }
 
 /// <summary>
@@ -721,7 +687,7 @@ HRESULT TextLayout::Initialize(const Document& document, const std::wstring& sel
     font->GetMetrics(&metrics);
     if (!metrics.designUnitsPerEm || !(metrics.ascent + metrics.descent)) return E_FAIL;
     fontMetrics_ = metrics;
-    vertical_ = !document.markdown && settings.vertical;
+    vertical_ = !document.markdown && !document.html && settings.vertical;
     rubySize_ = settings.fontSize * (settings.rubySizePercent / 100.0f);
     rubyCross_ = document.ruby.empty() || document.markdown ? 0.0f : MeasureFontLine(metrics, rubySize_).height;
     const float fontSize = static_cast<float>(settings.fontSize);
@@ -2001,12 +1967,16 @@ HRESULT DrawPage(const Document& document, size_t page, ID2D1RenderTarget* targe
     target->Clear(D2D1::ColorF(s.backgroundColor));
     // 本文の文字が余白やページ番号欄にはみ出さないようにする。
     const float clipLeft = layoutEngine.Vertical() ? right - layoutEngine.PlainCross() : left;
-    const float clipHeight = document.markdown || layoutEngine.Vertical()
+    const float clipHeight = document.markdown || document.html || layoutEngine.Vertical()
         ? layoutEngine.BodyHeight() : layoutEngine.PlainCross();
     target->PushAxisAlignedClip(D2D1::RectF(clipLeft, top, right, top + clipHeight), D2D1_ANTIALIAS_MODE_ALIASED);
-    status = document.markdown
-        ? DrawMarkdownBody(document, layoutEngine, begin, stop, target, brush.Get())
-        : DrawPlainBody(document, layoutEngine, begin, stop, target, brush.Get());
+    if (document.html) {
+        status = DrawHtmlPage(document, page, target, left, top, right - left, clipHeight);
+    } else if (document.markdown) {
+        status = DrawMarkdownBody(document, layoutEngine, begin, stop, target, brush.Get());
+    } else {
+        status = DrawPlainBody(document, layoutEngine, begin, stop, target, brush.Get());
+    }
     target->PopAxisAlignedClip();
     // 本文とは別のクリッピング領域を使ってページ番号を描く。
     if (SUCCEEDED(status) && number) {
@@ -2023,6 +1993,7 @@ HRESULT DrawPage(const Document& document, size_t page, ID2D1RenderTarget* targe
 
 }
 
+
 std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path, const Settings& settings,
                                                         size_t remaining)
 {
@@ -2030,7 +2001,7 @@ std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (handle == INVALID_HANDLE_VALUE) return std::shared_ptr<const MarkdownBitmap>();
     const std::unique_ptr<void, decltype(&CloseHandle)> file(handle, &CloseHandle);
-    if (!IsImageFile(file.get())) return std::shared_ptr<const MarkdownBitmap>();
+    if (!IsDocumentResourceFile(file.get())) return std::shared_ptr<const MarkdownBitmap>();
 
     ComScope com;
     if (!com.Ready()) return std::shared_ptr<const MarkdownBitmap>();
@@ -2076,6 +2047,8 @@ std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path
     const std::shared_ptr<MarkdownBitmap> bitmap = std::make_shared<MarkdownBitmap>();
     bitmap->width = scaledWidth;
     bitmap->height = scaledHeight;
+    bitmap->originalWidth = width;
+    bitmap->originalHeight = height;
     bitmap->pixels.resize(size);
     if (FAILED(source->CopyPixels(NULL, stride, size, bitmap->pixels.data()))) return std::shared_ptr<const MarkdownBitmap>();
     return bitmap;
@@ -2083,7 +2056,7 @@ std::shared_ptr<const MarkdownBitmap> LoadMarkdownImage(const std::wstring& path
 
 Result Paginate(Document& document)
 {
-    PrepareRubyText(document);
+    if (!document.html) PrepareRubyText(document);
     TextLayout layoutEngine;
     std::wstring font;
     HRESULT status = layoutEngine.Initialize(document, std::wstring(), &font);
@@ -2091,6 +2064,11 @@ Result Paginate(Document& document)
     std::vector<Cursor> boundaries;
     const Cursor first = { 0, 0 };
     boundaries.push_back(first);
+    if (document.html) {
+        document.font.swap(font);
+        return PaginateHtml(document, static_cast<float>(document.settings.width - document.settings.left -
+                            document.settings.right), layoutEngine.BodyHeight());
+    }
     if (document.markdown) {
         status = MarkdownBoundaries(document, layoutEngine, boundaries);
         if (FAILED(status)) return LayoutResult(status);

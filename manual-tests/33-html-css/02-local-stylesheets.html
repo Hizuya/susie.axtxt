@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>相対パスの CSS と画像</title>
+<link rel="stylesheet" href="styles/layout.css">
+<link rel="stylesheet" href="styles%2Frejected.css">
+</head>
+<body>
+  <h1>外部 CSS の読み込み</h1>
+  <p class="imported">A　入れ子の印刷用 CSS が適用されると緑の帯になります。</p>
+  <p class="image">B　追加 CSS の位置から相対参照した画像が右端に出ます。</p>
+  <p class="rejected">C　区切り文字をエスケープした CSS は適用されず、ここは赤くなりません。</p>
+</body>
+</html>

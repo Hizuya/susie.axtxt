@@ -1,0 +1,7 @@
+@media print {
+  .initial { background-color: #dbeedf; }
+  .picture {
+    background: #edf2f5 url(../../../32-html-images/assets/calibration.png) no-repeat right center;
+    background-size: 48px 24px;
+  }
+}

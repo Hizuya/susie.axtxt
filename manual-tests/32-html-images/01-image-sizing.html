@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>HTML の画像寸法</title>
+<style>
+  body { color: #172a3a; font: 16px "Yu Gothic", sans-serif; }
+  h1 { margin: 0 0 8px; font-size: 24px; }
+  p { margin: 10px 0 4px; }
+  img { display: block; }
+  .box { border: 1px solid #748c97; }
+  .narrow { width: 40px; }
+  .flex { display: flex; width: 40px; }
+  .css-size { width: 60px; height: 30px; }
+</style>
+</head>
+<body>
+  <h1>画像寸法の比較</h1>
+  <p>A　元の寸法 （96 × 48）</p>
+  <img src="assets/calibration.png" alt="元寸法の見本">
+  <p>B　幅属性だけ （72 × 36）</p>
+  <img src="assets/calibration.png" width="72" alt="幅指定の見本">
+  <p>C　40px のブロック内 （72 × 36）</p>
+  <div class="box narrow"><img src="assets/calibration.png" width="72" height="36" alt="ブロック内の見本"></div>
+  <p>D　40px の Flexbox 内 （72 × 36）</p>
+  <div class="box flex"><img src="assets/calibration.png" width="72" height="36" alt="Flexbox 内の見本"></div>
+  <p>E　CSS で上書き （60 × 30）</p>
+  <img class="css-size" src="assets/calibration.png" width="72" height="36" alt="CSS 指定の見本">
+</body>
+</html>

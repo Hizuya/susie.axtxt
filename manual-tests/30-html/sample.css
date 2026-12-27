@@ -1,0 +1,12 @@
+h1, h2 { color: #17495a; }
+h1 { border-bottom: 3px solid #38929b; padding-bottom: .2em; }
+.subtitle { color: #4c6870; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #91b7bc; padding: 4px 10px; text-align: left; }
+th { background: #dbecef; }
+.notice { background: #f9ecd2; border-left: 5px solid #a46816; padding: 8px 12px; }
+img { max-width: 220px; max-height: 110px; }
+
+@media print {
+  .screen-only { display: none; }
+}

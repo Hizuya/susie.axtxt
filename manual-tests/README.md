@@ -1,6 +1,6 @@
 # AXTXT の手動テスト
 
-[導入手順](../docs/archive.md#対応アプリに導入する)に従い、対応アプリで各フォルダーの TXT または Markdown を書庫として開きます。操作の基準は配布用の既定 INI です。設定を変える項目では、SPI と同じフォルダーの同名 INI を編集し、対象書庫を開き直します。拡張子を変更した場合は [設定の反映方法](../docs/configuration.md#plugin-セクション)を参照してください。
+[導入手順](../docs/archive.md#対応アプリに導入する)に従い、対応アプリで各フォルダーの TXT、Markdown、HTML を書庫として開きます。操作の基準は配布用の既定 INI です。設定を変える項目では、SPI と同じフォルダーの同名 INI を編集し、対象書庫を開き直します。拡張子を変更した場合は [設定の反映方法](../docs/configuration.md#plugin-セクション)を参照してください。
 
 | フォルダー | 確認すること |
 | --- | --- |
@@ -8,7 +8,7 @@
 | [02-pagination](02-pagination/) | 改行と空行が保持され、長い日本語や英単語が右余白の手前で折り返されることを確認します。複数ページの文書は番号の順に読み、行がページ境界で欠落・重複しないか確認します。空ファイルは背景だけの1ページです。 |
 | [03-fonts-and-emoji](03-fonts-and-emoji/) | 同じファイルを FontWeight=400 と 700、RenderingMode=Natural と Aliased などで比較します。カラー絵文字は、ファイル別 INI で Segoe UI Emoji を指定済みの 02-emoji.txt で確認します。03-mixed-text-and-emoji.txt は、同じページで日本語とカラー絵文字が表示されることを、追加の INI 指定なしで確認します。 |
 | [04-encoding-rules](04-encoding-rules/) | 隠し属性付きの .axtxt を使います。01-原稿1.txt は、ファイル別 INI のウェイト700とフォルダー INI の UTF-16BE が適用され、「天地」と表示されます。02-原稿2.txt は EUC-JP、03-原稿12.txt は CP932 です。パターンに一致しない 04-auto-utf8.txt は自動判定で開きます。 |
-| [05-extensions](05-extensions/) | SPI の INI の [Plugin] にある既定の Extensions=txt,md で 01-control.txt を開きます。Extensions=txt,md,log に変更して再起動すると、同内容の 02-additional.log も開きます。03-excluded.data はこの設定では対象外です。 |
+| [05-extensions](05-extensions/) | SPI の INI の [Plugin] にある既定の PlainTextExtensions=txt で 01-control.txt を開きます。PlainTextExtensions=txt,log に変更して再起動すると、同内容の 02-additional.log も開きます。03-excluded.data はこの設定では対象外です。 |
 | [06-timestamps](06-timestamps/) | 書庫内のすべての BMP の更新日時が、その TXT の更新日時と一致することを確認します。作成時に設定した日時は 01-document-a.txt が 2025-01-15 03:04:05、02-document-b.txt が 2025-06-20 14:06:07（日本時間）です。コピー等で元ファイルの更新日時が変わった場合は、手元の TXT の日時と比較します。 |
 | [08-page-numbers](08-page-numbers/) | ファイル別 INI で、番号の位置6か所、非表示、書式、文字サイズ、本文との間隔を比較します。 |
 | [10-markdown](10-markdown/) | 01-formatting.md で見出し、文字の装飾、リスト、引用、コード、絵文字を確認します。02-pagination.md ではコードブロックの行番号 01～75 がページ境界で欠落・重複しないか確認します。 03-list-wrapping.md では箇条書きの折り返しと字下げを確認します。 |
@@ -21,6 +21,11 @@
 | [20-vertical](20-vertical/README.md) | 縦書きの文字順と列順、折り返し方式、空行、改ページ、横書きのページ番号を確認します。英字、小書き仮名、句読点、単位記号、括弧を基準列と見比べます。縦書きのフォント機能 `vpal` と `vkna` の切り替えも確認できます。 |
 | [21-ruby](21-ruby/README.md) | 横書きと縦書きで同じ青空文庫ルビを表示し、記法、配置、長い組の折り返し、文書全体の間隔補正を確認します。 |
 | [22-tate-chu-yoko](22-tate-chu-yoko/README.md) | 縦中横の On／Off、半角数字2桁の対象判定、ルビとの併用、列末とページ境界での折り返しを確認します。 |
+| [30-html](30-html/README.md) | .html と .htm の組版、印刷用 CSS、相対画像、改ページ、拡張子が重複したときの保存エラーを確認します。 |
+| [31-html-pagination](31-html-pagination/README.md) | 背景画像に重なる文字行と、複数ページに続く表の改ページを確認します。 |
+| [32-html-images](32-html-images/README.md) | 元寸法、属性や CSS で指定した寸法、ページより高い画像、代替テキストを確認します。 |
+| [33-html-css](33-html-css/README.md) | 印刷用メディアクエリー、入れ子の外部 CSS、CSS からの相対画像参照を確認します。 |
+| [34-html-stylesheets](34-html-stylesheets/README.md) | INI の初期 CSS・上書き CSS、適用順、空欄による解除と指定 CSS が見つからない場合の描画を確認します。 |
 
 表と脚注の `02-pagination.md` には、本文領域を小さくして下中央にページ番号を出す `.md.axtxt` を添えています。ファイル別 INI の拡張子が既定の `.axtxt` なら、この設定で開けます。各ページの末尾と次ページの先頭を見比べ、確認用の番号に抜けや重複がないか確認します。番号を区切る位置は使用フォントによって変わります。
 

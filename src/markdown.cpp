@@ -48,7 +48,10 @@ void AppendEntity(std::wstring& target, const MD_CHAR* text, MD_SIZE size)
     }
 
     // 名前付き文字参照は ASCII。未定義の名前は元の表示を保つ。
-    std::string name(text, text + size);
+    std::string name;
+    name.reserve(size);
+    for (MD_SIZE i = 0; i < size; ++i)
+        name.push_back(static_cast<char>(text[i]));
     const ENTITY* entity = entity_lookup(name.data(), name.size());
     if (!entity) {
         target.append(text, size);
@@ -84,53 +87,7 @@ std::wstring ImageRelativePath(const MD_ATTRIBUTE& source)
         else value.append(source.text + start, length);
     }
 
-    std::wstring path;
-    for (size_t offset = 0; offset < value.size();) {
-        if (value[offset] != L'%') {
-            path.push_back(value[offset++]);
-            continue;
-        }
-        std::string bytes;
-        do {
-            if (offset + 2 >= value.size()) return std::wstring();
-            const int high = HexDigit(value[offset + 1]), low = HexDigit(value[offset + 2]);
-            if (high < 0 || low < 0) return std::wstring();
-            const char byte = static_cast<char>(high * 16 + low);
-            if (byte == '/' || byte == '\\') return std::wstring();
-            bytes.push_back(byte);
-            offset += 3;
-        } while (offset < value.size() && value[offset] == L'%');
-        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
-                                              static_cast<int>(bytes.size()), NULL, 0);
-        if (!count) return std::wstring();
-        const size_t start = path.size();
-        path.resize(start + count);
-        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
-                                static_cast<int>(bytes.size()), &path[start], count)) return std::wstring();
-    }
-
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    if (path.empty() || path.front() == L'\\' || path.back() == L'\\' ||
-        path.find_first_of(L":<>\"|?*") != std::wstring::npos) return std::wstring();
-    for (size_t i = 0; i < path.size(); ++i)
-        if (path[i] < L' ') return std::wstring();
-
-    for (size_t start = 0; start < path.size();) {
-        const size_t end = path.find(L'\\', start);
-        const std::wstring part = path.substr(start, end - start);
-        if (!part.empty() && part != L"." && part != L"..") {
-            if (part.back() == L' ' || part.back() == L'.') return std::wstring();
-            std::wstring stem = part.substr(0, part.find(L'.'));
-            while (!stem.empty() && stem.back() == L' ') stem.pop_back();
-            if (Equal(stem, L"CON") || Equal(stem, L"PRN") || Equal(stem, L"AUX") || Equal(stem, L"NUL") ||
-                Equal(stem, L"CONIN$") || Equal(stem, L"CONOUT$")) return std::wstring();
-            if (stem.size() == 4 && (Equal(stem.substr(0, 3), L"COM") || Equal(stem.substr(0, 3), L"LPT")) &&
-                wcschr(L"0123456789\u00b9\u00b2\u00b3", stem[3])) return std::wstring();
-        }
-        if (end == std::wstring::npos) break;
-        start = end + 1;
-    }
-    return path;
+    return ResourceRelativePath(value);
 }
 
 /// <summary>
@@ -477,7 +434,7 @@ private:
     const std::wstring directory_;
     std::map<std::wstring, std::shared_ptr<const MarkdownBitmap>> images_;
     // x86 ホストで一つの文書が保持する画像の画素データを制限する。
-    size_t imageBytesLeft_ = 128U * 1024 * 1024;
+    size_t imageBytesLeft_ = kDocumentImageBytes;
     std::vector<MarkdownBlock> blocks_;
     std::vector<List> lists_;
     std::vector<unsigned> styles_;
@@ -521,6 +478,57 @@ Result MarkdownParser::Parse()
     return Success;
 }
 
+}
+
+std::wstring ResourceRelativePath(const std::wstring& value)
+{
+    std::wstring path;
+    for (size_t offset = 0; offset < value.size();) {
+        if (value[offset] != L'%') {
+            path.push_back(value[offset++]);
+            continue;
+        }
+        std::string bytes;
+        do {
+            if (offset + 2 >= value.size()) return std::wstring();
+            const int high = HexDigit(value[offset + 1]), low = HexDigit(value[offset + 2]);
+            if (high < 0 || low < 0) return std::wstring();
+            const char byte = static_cast<char>(high * 16 + low);
+            if (byte == '/' || byte == '\\') return std::wstring();
+            bytes.push_back(byte);
+            offset += 3;
+        } while (offset < value.size() && value[offset] == L'%');
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                                              static_cast<int>(bytes.size()), NULL, 0);
+        if (!count) return std::wstring();
+        const size_t start = path.size();
+        path.resize(start + count);
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                                static_cast<int>(bytes.size()), &path[start], count)) return std::wstring();
+    }
+
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    if (path.empty() || path.front() == L'\\' || path.back() == L'\\' ||
+        path.find_first_of(L":<>\"|?*") != std::wstring::npos) return std::wstring();
+    for (size_t i = 0; i < path.size(); ++i)
+        if (path[i] < L' ') return std::wstring();
+
+    for (size_t start = 0; start < path.size();) {
+        const size_t end = path.find(L'\\', start);
+        const std::wstring part = path.substr(start, end - start);
+        if (!part.empty() && part != L"." && part != L"..") {
+            if (part.back() == L' ' || part.back() == L'.') return std::wstring();
+            std::wstring stem = part.substr(0, part.find(L'.'));
+            while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+            if (Equal(stem, L"CON") || Equal(stem, L"PRN") || Equal(stem, L"AUX") || Equal(stem, L"NUL") ||
+                Equal(stem, L"CONIN$") || Equal(stem, L"CONOUT$")) return std::wstring();
+            if (stem.size() == 4 && (Equal(stem.substr(0, 3), L"COM") || Equal(stem.substr(0, 3), L"LPT")) &&
+                wcschr(L"0123456789\u00b9\u00b2\u00b3", stem[3])) return std::wstring();
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    return path;
 }
 
 Result ParseMarkdown(Document& document)

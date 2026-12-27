@@ -1,0 +1,10 @@
+[Document]
+Width=620
+Height=400
+MarginLeft=28
+MarginRight=28
+MarginTop=20
+MarginBottom=20
+PageNumberPosition=None
+HtmlDefaultStylesheet=styles/default.css
+HtmlOverrideStylesheet=styles/override.css

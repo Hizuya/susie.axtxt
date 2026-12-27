@@ -76,6 +76,7 @@ public:
     ~TestDirectory()
     {
         for (size_t i = 0; i < files_.size(); ++i) DeleteFileW(files_[i].c_str());
+        for (auto it = folders_.rbegin(); it != folders_.rend(); ++it) RemoveDirectoryW(it->c_str());
         RemoveDirectoryW(path_.c_str());
     }
 
@@ -87,6 +88,16 @@ public:
     /// テスト用ファイルの絶対パス。
     /// </returns>
     std::wstring Path(const wchar_t* name) const { return path_ + L"\\" + name; }
+
+    /// <summary>
+    /// テスト用フォルダーの下に、後で自動削除するサブフォルダーを作る。
+    /// </summary>
+    void CreateFolder(const wchar_t* name)
+    {
+        const auto path = Path(name);
+        Check(CreateDirectoryW(path.c_str(), NULL) != FALSE, "cannot create a test subdirectory");
+        folders_.push_back(path);
+    }
 
     /// <summary>
     /// 必要に応じて UTF-8 の BOM を含め、テスト用 INI を指定どおりのバイト列で書き込む。
@@ -114,6 +125,7 @@ private:
     TestDirectory& operator=(const TestDirectory&) = delete;
     std::wstring path_;
     std::vector<std::wstring> files_;
+    std::vector<std::wstring> folders_;
 };
 
 /// <summary>
@@ -207,18 +219,30 @@ void TestCodePageNames()
         { "50221", Iso2022JpKana }, { "50222", Iso2022JpShiftKana }
     };
     TestDirectory files;
-    for (size_t i = 0; i < _countof(cases); ++i) {
-        const std::string number(cases[i].number);
-        Settings settings;
+    // 各設定を、固有の TXT と同じベース名の INI で検証する。
+    const auto readSettings = [&files](const std::wstring& stem, const std::string& ini, Settings& settings) {
+        const std::wstring documentName = stem + L".txt";
+        const std::wstring iniName = stem + L".ini";
+        files.Write(documentName.c_str(), "");
+        files.Write(iniName.c_str(), ini.c_str());
+        return ReadDocumentSettings(files.Path(iniName.c_str()), files.Path(documentName.c_str()), settings);
+    };
+
+    for (const auto& test : cases) {
+        const std::string number(test.number);
+        const std::wstring stem = L"codepage-" + std::wstring(number.begin(), number.end());
         const std::string withPrefix = "[Document]\nEncoding=cP" + number + "\nEncodingPriority=" + number + "\n";
-        files.Write(L"sample.ini", withPrefix.c_str());
-        Check(ReadDocumentSettings(files.Path(L"sample.ini"), files.Path(L"sample.txt"), settings) == Success &&
-              settings.encoding == cases[i].expected && settings.priority.front() == cases[i].expected,
+        Settings prefixedSettings;
+        Check(readSettings(stem + L"-prefixed", withPrefix, prefixedSettings) == Success &&
+              prefixedSettings.encoding == test.expected && !prefixedSettings.priority.empty() &&
+              prefixedSettings.priority.front() == test.expected,
               "prefixed Encoding or numeric EncodingPriority did not resolve");
+
         const std::string numeric = "[Document]\nEncoding=" + number + "\nEncodingPriority=CP" + number + "\n";
-        files.Write(L"sample.ini", numeric.c_str());
-        Check(ReadDocumentSettings(files.Path(L"sample.ini"), files.Path(L"sample.txt"), settings) == Success &&
-              settings.encoding == cases[i].expected && settings.priority.front() == cases[i].expected,
+        Settings numericSettings;
+        Check(readSettings(stem + L"-numeric", numeric, numericSettings) == Success &&
+              numericSettings.encoding == test.expected && !numericSettings.priority.empty() &&
+              numericSettings.priority.front() == test.expected,
               "numeric Encoding or prefixed EncodingPriority did not resolve");
     }
 
@@ -229,8 +253,7 @@ void TestCodePageNames()
     std::wstring text;
     Check(DecodeText(japanese, Auto, settings.priority, text) && text == L"\x65e5\x672c\x301c",
           "CP51932 changed the default automatic detection");
-    files.Write(L"sample.ini", "[Document]\nEncodingPriority=51932\n");
-    Check(ReadDocumentSettings(files.Path(L"sample.ini"), files.Path(L"sample.txt"), settings) == Success &&
+    Check(readSettings(L"codepage-51932-priority", "[Document]\nEncodingPriority=51932\n", settings) == Success &&
           DecodeText(japanese, Auto, settings.priority, text) && text == L"\x65e5\x672c\xff5e",
           "CP51932 was not considered in the configured priority");
     Check(!DecodeText(Bytes("\x8f\xb0\xa1"), Cp51932, settings.priority, text), "CP51932 accepted a JIS X 0212 sequence");
@@ -244,12 +267,26 @@ void TestExtensionRegistration()
 {
     TestDirectory files;
     files.Write(L"sample.ini", "[Plugin]\nExtensions=txt,.LOG,*.data,log\n[Document]\nExtensions=zip\n");
-    std::vector<std::wstring> extensions;
-    Check(ReadRegisteredExtensions(files.Path(L"sample.ini"), extensions) == Success && extensions.size() == 3,
+    PluginSettings pluginSettings;
+    Check(ReadPluginSettings(files.Path(L"sample.ini"), pluginSettings) == Success && pluginSettings.plainTextExtensions.size() == 3,
           "extension normalization or deduplication");
-    Check(SupportsExtension(extensions, L"C:\\a.b\\report.LOG"), "case-insensitive extension");
-    Check(!SupportsExtension(extensions, L"C:\\a.txt\\report"), "matched a directory extension");
-    Check(!SupportsExtension(extensions, L"report.zip"), "document settings registered an extension");
+    Check(SupportsExtension(pluginSettings.plainTextExtensions, L"C:\\a.b\\report.LOG"), "case-insensitive extension");
+    Check(!SupportsExtension(pluginSettings.plainTextExtensions, L"C:\\a.txt\\report"), "matched a directory extension");
+    Check(!SupportsExtension(pluginSettings.plainTextExtensions, L"report.zip"), "document settings registered an extension");
+    Check(FormatForPath(PluginSettings(), L"C:\\docs\\page.HTM") == DocumentFormat::Html, "default HTM format");
+    files.Write(L"formats.ini", "[Plugin]\nExtensions=txt,log,md,html\nMarkdownExtensions=mkd\nHtmlExtensions=htm,article\n");
+    Check(ReadPluginSettings(files.Path(L"formats.ini"), pluginSettings) == Success &&
+          FormatForPath(pluginSettings, L"notes.log") == DocumentFormat::PlainText &&
+          FormatForPath(pluginSettings, L"notes.mkd") == DocumentFormat::Markdown &&
+          FormatForPath(pluginSettings, L"page.article") == DocumentFormat::Html &&
+          FormatForPath(pluginSettings, L"page.html") == DocumentFormat::Unsupported &&
+          FormatForPath(pluginSettings, L"notes.md") == DocumentFormat::Unsupported,
+          "format-specific lists did not override the corresponding legacy groups");
+    std::vector<std::wstring> keys = { L"PlainTextExtensions", L"MarkdownExtensions", L"HtmlExtensions" };
+    std::vector<std::wstring> values = { L"txt", L"md", L"html,htm" };
+    Check(ReadSpiIniValues(L"[Plugin]\nExtensions=txt,log,md,html\nHtmlExtensions=htm\n", true, keys, values) &&
+          values == std::vector<std::wstring>{ L"txt,log", L"md", L"htm" },
+          "settings fields did not show effective legacy and explicit values");
 }
 
 /// <summary>
@@ -265,18 +302,77 @@ void TestLayeredSettings()
         "[Document:*.txt]\nWidth=640\nFontWeight=500\n"
         "[Document:Chapter1.txt]\nMarginTop=30\n");
     files.Write(L".all", "\xef\xbb\xbf[Plugin]\nFileIniExtension=.wrong\n"
-        "[Document]\nFontWeight=600\nMarginTop=25\n"
+        "[Document]\nFontWeight=600\nfontweight=800\nMarginTop=25\n"
+        "[DOCUMENT]\nWidth=invalid\n"
         "[Document:chapter*.txt]\nFontSize=25\nFontSize=26\n"
         "[Document:chapter?.txt]\nFontSize=27\n"
-        "[Document:chapter1.txt]\nPageNumberPosition=BottomCenter\n");
+        "[Document:chapter1.txt]\nFontSize=28\nPageNumberPosition=BottomCenter\n");
     files.Write(L"Chapter1.txt.one", "[Document]\nEncoding=Auto\nPageNumberFormat={page} / {pages}\n"
         "[Document:*.txt]\nFontWeight=900\n");
     Settings settings;
     Check(ReadDocumentSettings(spi, path, settings) == Success, "could not resolve the three INIs");
     Check(settings.encoding == Auto && settings.pageNumberFormat == L"{page} / {pages}", "file overrides");
-    Check(settings.fontSize == 27 && settings.fontWeight == 600 && settings.top == 25, "folder overrides");
+    Check(settings.fontSize == 26 && settings.fontWeight == 600 && settings.top == 25, "folder overrides in section order");
     Check(settings.width == 640 && settings.height == 560, "SPI defaults and wildcard section");
     Check(settings.pageNumberPosition == PageNumberPosition::BottomCenter, "page number positioning");
+}
+
+/// <summary>
+/// フォルダーをまたぐ継承と、ファイル別・フォルダー INI による探索の打ち切りを確認する。
+/// </summary>
+void TestInheritedFolderSettings()
+{
+    TestDirectory files;
+    files.CreateFolder(L"parent");
+    files.CreateFolder(L"parent\\gap");
+    files.CreateFolder(L"parent\\gap\\child");
+    files.Write(L"preview.ini", "[Plugin]\nFolderIniExtension=rules\n"
+        "[Document]\nRoot=ignored\nHeight=800\nEncoding=CP932\n");
+    files.Write(L".rules", "[Document]\nRoot=True\nWidth=700\n");
+    files.Write(L"parent\\.rules", "[Document:chapter2.html]\nRoot=False\n"
+        "[Document:chapter*.html]\nRoot=True\nFontSize=40\n"
+        "HtmlDefaultStylesheet=styles/parent.css\n");
+    files.Write(L"parent\\gap\\child\\.axtxt", "[Document]\nHeight=450\n");
+    files.Write(L"parent\\gap\\child\\.rules", "[Document:chapter?.html]\nRoot=invalid\nroot = fAlSe\n"
+        "[Document:chapter*.html]\nRoot=invalid\n"
+        "[Document]\nRoot=True\nFontSize=26\n");
+    files.Write(L"parent\\gap\\child\\chapter1.html.axtxt", "[Document]\nRoot=False\nEncoding=Auto\n");
+
+    const auto spi = files.Path(L"preview.ini");
+    const auto chapter1 = files.Path(L"parent\\gap\\child\\chapter1.html");
+    const auto inheritedCss = files.Path(L"parent\\styles\\parent.css");
+    Settings settings;
+    Check(ReadDocumentSettings(spi, chapter1, settings, nullptr, DocumentFormat::Html) == Success &&
+          settings.fontSize == 26 && settings.width == 1080 && settings.height == 800 &&
+          settings.encoding == Auto && Equal(settings.htmlDefaultStylesheet, inheritedCss),
+          "incorrect inheritance or parent Root did not stop the search");
+    Check(ReadDocumentSettings(spi, files.Path(L"parent\\gap\\child\\chapter2.html"), settings) == Success &&
+          settings.width == 700 && settings.encoding == Cp932,
+          "matching Root=False did not override Root=True in the same INI");
+    Check(ReadDocumentSettings(spi, files.Path(L"parent\\gap\\child\\other.html"), settings) == Success &&
+          settings.fontSize == 26 && settings.width == 1080,
+          "unnamed Document Root did not stop the search");
+    Check(ReadDocumentSettings(spi, files.Path(L"parent\\gap\\child\\chapter12.html"), settings) == InvalidData &&
+          settings.fontSize == 26 && settings.width == 1080,
+          "effective invalid Root did not reject the configuration");
+
+    files.Write(L"parent\\gap\\child\\other.html.axtxt", "[Document]\nRoot=invalid\n");
+    Check(ReadDocumentSettings(spi, files.Path(L"parent\\gap\\child\\other.html"), settings) == InvalidData,
+          "invalid file Root did not reject the configuration");
+
+    files.Write(L".rules", "[Malformed\n");
+    Check(ReadDocumentSettings(spi, chapter1, settings) == Success,
+          "a malformed INI above Root affected settings");
+    Check(ReadDocumentSettings(spi, files.Path(L"parent\\gap\\child\\chapter2.html"), settings) == InvalidData,
+          "a malformed INI in an explored parent was ignored");
+
+    files.Write(L"parent\\gap\\child\\.rules", "[Malformed\n");
+    files.Write(L"parent\\gap\\child\\chapter1.html.axtxt",
+        "[Document]\nRoot=tRuE\nEncoding=Auto\n");
+    Check(ReadDocumentSettings(spi, chapter1, settings, nullptr, DocumentFormat::Html) == Success &&
+          settings.fontSize == Settings().fontSize && settings.width == Settings().width &&
+          settings.height == 800 && settings.encoding == Auto && settings.htmlDefaultStylesheet.empty(),
+          "file Root=True did not skip folder INIs and retain SPI and built-in defaults");
 }
 
 /// <summary>
@@ -322,15 +418,15 @@ void TestSettingsReload()
 void TestSpiIniEditing()
 {
     std::wstring text = L"; コメント\r\n[Plugin]\r\nExtensions=txt\r\n[Document]\r\n"
-        L"FontSize=20\r\n[DOCUMENT]\r\nfOnTsIzE  =  21  \r\n"
+        L"fOnTsIzE  =  20  \r\nFontSize=21\r\n[DOCUMENT]\r\nFontSize=22\r\nTextColor=#112233\r\n"
         L"[Document:*.txt]\r\nFontSize=45\r\n";
     Check(UpdateSpiIniValue(text, false, L"FontSize", L"24"), "could not edit existing field");
     Check(text == L"; コメント\r\n[Plugin]\r\nExtensions=txt\r\n[Document]\r\n"
-        L"FontSize=20\r\n[DOCUMENT]\r\nfOnTsIzE  =  24  \r\n"
+        L"fOnTsIzE  =  24  \r\nFontSize=21\r\n[DOCUMENT]\r\nFontSize=22\r\nTextColor=#112233\r\n"
         L"[Document:*.txt]\r\nFontSize=45\r\n", "INI update modified other lines or spacing");
     Check(UpdateSpiIniValue(text, false, L"PageNumberPosition", L"BottomCenter"), "could not insert new field");
-    Check(text.find(L"[DOCUMENT]\r\nPageNumberPosition=BottomCenter\r\n") != std::wstring::npos,
-          "new field not inserted into the last matching section");
+    Check(text.find(L"[Document]\r\nPageNumberPosition=BottomCenter\r\n") != std::wstring::npos,
+          "new field not inserted into the first matching section");
 
     const wchar_t* const fields[] = { L"FontSize", L"TextColor" };
     const std::vector<std::wstring> keys(fields, fields + _countof(fields));
@@ -339,24 +435,47 @@ void TestSpiIniEditing()
           "editor did not resolve default-section values");
 
     Check(UpdateSpiIniValue(text, true, L"Extensions", L"txt,log"), "could not edit plugin field");
-    std::vector<std::wstring> extensions;
+    PluginSettings pluginSettings;
     SpiIniError error = {};
     Settings preview;
     preview.fontSize = 18;
-    Check(ValidateSpiIni(text, extensions, error, &preview) && extensions.size() == 2 && extensions[1] == L"log",
+    Check(ValidateSpiIni(text, pluginSettings, error, &preview) && pluginSettings.plainTextExtensions.size() == 2 && pluginSettings.plainTextExtensions[1] == L"log",
           "valid INI did not produce an updated extension list");
     Check(preview.fontSize == 24 && preview.pageNumberPosition == PageNumberPosition::BottomCenter,
           "preview did not receive the common document settings");
-    Check(!ValidateSpiIni(text + L"[Document]\r\nWidth=1", extensions, error, &preview) &&
+    Check(!ValidateSpiIni(L"[Document]\r\nWidth=1", pluginSettings, error, &preview) &&
           error.type == SpiIniErrorType::PageDimensions && preview.width == Settings().width,
           "invalid page dimensions changed the preview settings");
-    Check(!ValidateSpiIni(text + L"[Document]\r\nHeight=130", extensions, error) &&
+    Check(!ValidateSpiIni(L"[Document]\r\nFontSize=24\r\nHeight=130", pluginSettings, error) &&
           error.type == SpiIniErrorType::PageDimensions, "accepted a page too short for one body line");
-    Check(!ValidateSpiIni(text + L"[Document]\r\nPageNumberMargin=2000", extensions, error) &&
+    Check(!ValidateSpiIni(L"[Document]\r\nPageNumberPosition=BottomCenter\r\nPageNumberMargin=2000", pluginSettings, error) &&
           error.type == SpiIniErrorType::PageDimensions, "accepted a page number margin that displaced every body line");
-    Check(!ValidateSpiIni(text + L"[Plugin]\r\nExtensions=", extensions, error) &&
-          error.type == SpiIniErrorType::PluginValue && error.key == L"Extensions", "accepted invalid extension list");
-    Check(!ValidateSpiIni(text + L"Unexpected text", extensions, error) &&
+    Check(!ValidateSpiIni(L"[Document]\nHtmlOverrideStylesheet=C:\\styles\\print.css\n", pluginSettings, error) &&
+          error.type == SpiIniErrorType::DocumentValue && error.key == L"HtmlOverrideStylesheet",
+          "accepted an absolute path for HTML CSS");
+    Check(ValidateSpiIni(L"[Document]\nHtmlDefaultStylesheet=../styles/first.css\nHtmlOverrideStylesheet=\n",
+                         pluginSettings, error), "rejected a relative path or empty HTML CSS setting");
+    Check(!ValidateSpiIni(L"[Plugin]\nHtmlExtensions=html,,htm\n", pluginSettings, error) &&
+          error.type == SpiIniErrorType::PluginValue && error.key == L"HtmlExtensions", "accepted invalid extension list");
+    Check(!ValidateSpiIni(L"[Plugin]\nPlainTextExtensions=txt,*.HTM\nHtmlExtensions=.htm\n", pluginSettings, error) &&
+          error.type == SpiIniErrorType::DuplicateExtension && Equal(error.extension, L"htm") &&
+          error.key == L"HtmlExtensions" && error.conflictingKey == L"PlainTextExtensions",
+          "save accepted an extension in two formats");
+    Check(!ValidateSpiIni(L"[Plugin]\nHtmlExtensions=htm,.HTM\n", pluginSettings, error) &&
+          error.type == SpiIniErrorType::DuplicateExtension && error.key == L"HtmlExtensions" &&
+          error.conflictingKey.empty(), "save accepted a repeated extension in one field");
+    Check(ValidateSpiIni(L"[Plugin]\nPlainTextExtensions=\nMarkdownExtensions=\nHtmlExtensions=\n",
+                         pluginSettings, error) &&
+          FormatForPath(pluginSettings, L"page.htm") == DocumentFormat::Unsupported &&
+          FormatForPath(pluginSettings, L"page.md") == DocumentFormat::Unsupported &&
+          FormatForPath(pluginSettings, L"page.txt") == DocumentFormat::Unsupported,
+          "empty fields did not disable their formats");
+    Check(ValidateSpiIni(text + L"[Plugin]\r\nStrictGetFileDestination=On", pluginSettings, error) &&
+          pluginSettings.strictGetFileDestination, "accepted strict archive destination");
+    Check(!ValidateSpiIni(text + L"[Plugin]\r\nStrictGetFileDestination=Invalid", pluginSettings, error) &&
+          error.type == SpiIniErrorType::PluginValue && error.key == L"StrictGetFileDestination",
+          "rejected invalid archive destination setting");
+    Check(!ValidateSpiIni(text + L"Unexpected text", pluginSettings, error) &&
           error.type == SpiIniErrorType::Syntax && error.line > 1, "accepted a broken INI line");
 
     std::wstring newSection = L"; 既存コメント";
@@ -437,12 +556,12 @@ void TestPlainRuby()
           defaults.rubySizePercent == 50, "plain text setting defaults");
     Settings configured;
     SpiIniError error = {};
-    std::vector<std::wstring> extensions;
+    PluginSettings pluginSettings;
     Check(ValidateSpiIni(L"[Document]\nWritingDirection=Vertical\nAozoraRuby=On\n"
-                         L"RubySizePercent=60\nWordWrapping=Character\n", extensions, error, &configured) &&
+                         L"RubySizePercent=60\nWordWrapping=Character\n", pluginSettings, error, &configured) &&
           configured.vertical && configured.aozoraRuby && configured.characterWrap &&
           configured.rubySizePercent == 60, "plain text setting values");
-    Check(!ValidateSpiIni(L"[Document]\nRubySizePercent=0\n", extensions, error),
+    Check(!ValidateSpiIni(L"[Document]\nRubySizePercent=0\n", pluginSettings, error),
           "accepted a zero ruby size");
 
     Document document;
@@ -567,10 +686,10 @@ void TestTateChuYoko()
     Check(Settings().tateChuYoko, "tate-chu-yoko should default to On");
     Settings configured;
     SpiIniError error = {};
-    std::vector<std::wstring> extensions;
-    Check(ValidateSpiIni(L"[Document]\nTateChuYoko=Off\n", extensions, error, &configured) &&
+    PluginSettings pluginSettings;
+    Check(ValidateSpiIni(L"[Document]\nTateChuYoko=Off\n", pluginSettings, error, &configured) &&
           !configured.tateChuYoko, "TateChuYoko INI value");
-    Check(!ValidateSpiIni(L"[Document]\nTateChuYoko=Unexpected\n", extensions, error),
+    Check(!ValidateSpiIni(L"[Document]\nTateChuYoko=Unexpected\n", pluginSettings, error),
           "accepted an unknown TateChuYoko value");
 
     for (bool character : { false, true }) {
@@ -669,12 +788,12 @@ void TestDisableVerticalVpal()
     Check(Settings().disableVpal, "DisableVpal should default to On");
     Settings configured;
     SpiIniError error = {};
-    std::vector<std::wstring> extensions;
-    Check(ValidateSpiIni(L"[Document]\nDisableVpal=Off\n", extensions, error, &configured) &&
+    PluginSettings pluginSettings;
+    Check(ValidateSpiIni(L"[Document]\nDisableVpal=Off\n", pluginSettings, error, &configured) &&
           !configured.disableVpal, "DisableVpal Off INI value");
-    Check(ValidateSpiIni(L"[Document]\nDisableVpal=On\n", extensions, error, &configured) &&
+    Check(ValidateSpiIni(L"[Document]\nDisableVpal=On\n", pluginSettings, error, &configured) &&
           configured.disableVpal, "DisableVpal On INI value");
-    Check(!ValidateSpiIni(L"[Document]\nDisableVpal=Unexpected\n", extensions, error),
+    Check(!ValidateSpiIni(L"[Document]\nDisableVpal=Unexpected\n", pluginSettings, error),
           "accepted an unknown DisableVpal value");
 
     for (const wchar_t* font : { L"Yu Gothic", L"Meiryo" }) {
@@ -739,12 +858,12 @@ void TestDisableVerticalVkna()
     Check(!Settings().disableVkna, "DisableVkna should default to Off");
     Settings configured;
     SpiIniError error = {};
-    std::vector<std::wstring> extensions;
-    Check(ValidateSpiIni(L"[Document]\nDisableVkna=On\n", extensions, error, &configured) &&
+    PluginSettings pluginSettings;
+    Check(ValidateSpiIni(L"[Document]\nDisableVkna=On\n", pluginSettings, error, &configured) &&
           configured.disableVkna, "DisableVkna On INI value");
-    Check(ValidateSpiIni(L"[Document]\nDisableVkna=Off\n", extensions, error, &configured) &&
+    Check(ValidateSpiIni(L"[Document]\nDisableVkna=Off\n", pluginSettings, error, &configured) &&
           !configured.disableVkna, "DisableVkna Off INI value");
-    Check(!ValidateSpiIni(L"[Document]\nDisableVkna=Unexpected\n", extensions, error),
+    Check(!ValidateSpiIni(L"[Document]\nDisableVkna=Unexpected\n", pluginSettings, error),
           "accepted an unknown DisableVkna value");
 
     Document document;
@@ -971,6 +1090,7 @@ int main()
         { "Code page names", TestCodePageNames },
         { "Extension registration", TestExtensionRegistration },
         { "Layered INI settings", TestLayeredSettings },
+        { "Inherited folder INI settings", TestInheritedFolderSettings },
         { "Wildcard character matching", TestWildcardCharacter },
         { "Settings reload", TestSettingsReload },
         { "SPI INI editing", TestSpiIniEditing },

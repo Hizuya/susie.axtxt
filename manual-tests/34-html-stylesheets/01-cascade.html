@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>追加 CSS の適用順</title>
+  <style>
+    .author { background-color: #cce9f2; }
+    .last { background-color: #f4c4a4; }
+    #specific { background-color: #d9d1f0; }
+    .inline { background-color: #fff0c8; }
+  </style>
+</head>
+<body>
+  <h1>追加 CSS の適用順</h1>
+  <p class="initial">A　初期 CSS が付けた薄緑の背景</p>
+  <p class="author">B　HTML 自身の薄青の背景</p>
+  <p class="last">C　上書き CSS が付けた薄緑の背景</p>
+  <p id="specific" class="specific">D　詳細度の高いセレクターで薄紫の背景</p>
+  <p class="inline" style="background-color: #fff0c8">E　style 属性で薄黄色の背景</p>
+  <p class="picture">F　初期 CSS に対する相対パスの画像</p>
+</body>
+</html>

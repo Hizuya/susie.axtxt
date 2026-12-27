@@ -1,6 +1,6 @@
 # Markdown の表示
 
-`.md` を開くと CommonMark の構文と MD4C の GitHub 向け拡張を解析し、ページごとの BMP として表示します。既存の INI で対象拡張子を指定している場合は、`[Plugin]` の `Extensions` に `md` を追加します。外部エディターで拡張子の設定を変更した場合は、[設定の反映方法](configuration.md#plugin-セクション)を参照してください。
+`.md` を開くと CommonMark の構文と MD4C の GitHub 向け拡張を解析し、ページごとの BMP として表示します。既存の INI で対象拡張子を指定している場合は、`[Plugin]` の `MarkdownExtensions` に `md` を指定します。外部エディターで拡張子の設定を変更した場合は、[設定の反映方法](configuration.md#plugin-セクション)を参照してください。
 
 ## 基本書式
 
@@ -36,4 +36,4 @@ PNG、JPEG、BMP、GIF、TIFF、ICO の先頭フレームを WIC で読み込み
 
 コード背景はインラインとブロックで共通です。ページ背景に文字色を少し混ぜて決めるため、配色を変更するとコードの背景色も変わります。Markdown だけ配色や本文フォントを変える場合は、SPI の INI またはフォルダー INI の `[Document:*.md]` に指定します。
 
-構文解析には、Git サブモジュールで取得する [MD4C 0.6.0](https://github.com/mity/md4c/tree/v0.6.0) を静的リンクします。配布時はビルド出力の `MD4C-LICENSE.md` を同梱します。
+構文解析には、Git サブモジュールで取得する [MD4C 0.6.0](https://github.com/mity/md4c/tree/v0.6.0) を静的リンクします。配布 ZIP には MD4C のライセンスを `MD4C-LICENSE.md` として収録します。

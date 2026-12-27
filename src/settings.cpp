@@ -1,19 +1,19 @@
 ﻿#include "common.h"
+#include <objbase.h>
+#include <pathcch.h>
 #include <algorithm>
 #include <cwchar>
 #include <cfloat>
+#include <climits>
 #include <locale.h>
 #include <map>
 #include <utility>
 #include <stdlib.h>
 
+#pragma comment(lib, "pathcch.lib")
+
 namespace axtxt {
 namespace {
-
-/// <summary>
-/// 32 ビットのホスト内で本文や INI を読み込む際のバッファサイズを制限する。
-/// </summary>
-const DWORD kMaxInputBytes = 32 * 1024 * 1024;
 
 /// <summary>
 /// Win32 のファイルハンドルをスコープ内で管理する。
@@ -126,6 +126,19 @@ bool Number(const std::wstring& value, int min, int max, int& result)
 }
 
 /// <summary>
+/// ファイル指定の上限を MiB からバイト数に変換する。
+/// 文字コード変換が受け取れる int の範囲内に収める。
+/// </summary>
+bool MaxFileInputBytes(const std::wstring& value, DWORD& bytes)
+{
+    const int bytesPerMiB = 1024 * 1024;
+    int limit;
+    if (!Number(value, 1, INT_MAX / bytesPerMiB, limit)) return false;
+    bytes = static_cast<DWORD>(limit) * bytesPerMiB;
+    return true;
+}
+
+/// <summary>
 /// ホストのロケールにかかわらず、ピリオドを小数点として読み取る。
 /// </summary>
 /// <param name="value">検証する INI の値。</param>
@@ -174,16 +187,19 @@ bool RenderingMode(const std::wstring& value, DWRITE_RENDERING_MODE& result)
 }
 
 /// <summary>
-/// 拡張子の表記を正規化し、重複する場合は最初の表記を残す。
+/// カンマ区切りの拡張子を正規化する。旧設定では重複の最初の値を残す。
 /// </summary>
-/// <param name="value">カンマ区切りの拡張子一覧。</param>
+/// <param name="value">カンマ区切りの拡張子一覧。空文字列は空の一覧を表す。</param>
 /// <param name="extensions">検証済みの拡張子の格納先。</param>
+/// <param name="repeated">重複をエラーにする場合は、その拡張子の格納先。旧設定では nullptr。</param>
 /// <returns>
 /// 全項目が有効なら true。
 /// </returns>
-bool ExtensionList(const std::wstring& value, std::vector<std::wstring>& extensions)
+bool ExtensionList(const std::wstring& value, std::vector<std::wstring>& extensions,
+                   std::wstring* repeated = nullptr)
 {
-    std::vector<std::wstring> items = Split(value, L',');
+    std::vector<std::wstring> items;
+    if (!value.empty()) items = Split(value, L',');
     std::vector<std::wstring> result;
     for (size_t i = 0; i < items.size(); ++i) {
         std::wstring& item = items[i];
@@ -193,6 +209,10 @@ bool ExtensionList(const std::wstring& value, std::vector<std::wstring>& extensi
             L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+") != std::wstring::npos) return false;
         bool duplicate = false;
         for (size_t j = 0; j < result.size(); ++j) duplicate = duplicate || Equal(result[j], item);
+        if (duplicate && repeated) {
+            *repeated = item;
+            return false;
+        }
         if (!duplicate) result.push_back(item);
     }
     extensions.swap(result);
@@ -255,6 +275,23 @@ bool ParsePageNumberPosition(const std::wstring& value, PageNumberPosition& resu
 }
 
 /// <summary>
+/// HTML の追加スタイルシートの INI キーと設定上の格納先。
+/// </summary>
+struct StylesheetField {
+    const wchar_t* key;
+    std::wstring Settings::*path;
+};
+
+/// <summary>
+/// ファイルの出所を保持して解決する HTML 専用のパス設定。
+/// </summary>
+constexpr StylesheetField stylesheetFields[] = {
+    { L"HtmlDefaultStylesheet", &Settings::htmlDefaultStylesheet },
+    { L"HtmlOverrideStylesheet", &Settings::htmlOverrideStylesheet }
+};
+
+
+/// <summary>
 /// 採用した文書設定を検証して適用し、未定義のキーは読み飛ばす。
 /// </summary>
 /// <param name="key">解決済みの設定キー。</param>
@@ -265,6 +302,12 @@ bool ParsePageNumberPosition(const std::wstring& value, PageNumberPosition& resu
 /// </returns>
 bool DocumentOption(const std::wstring& key, const std::wstring& value, Settings& settings)
 {
+    for (const auto& field : stylesheetFields) {
+        if (Equal(key, field.key)) {
+            settings.*field.path = ResourceRelativePath(value);
+            return value.empty() || !(settings.*field.path).empty();
+        }
+    }
     if (Equal(key, L"Encoding")) {
         settings.encoding = ParseEncoding(value);
         return settings.encoding != InvalidEncoding;
@@ -434,6 +477,11 @@ struct IniSection {
     std::wstring name;
     std::wstring pattern;
     IniValues values;
+
+    bool IsCommonDocument() const
+    {
+        return pattern.empty() && Equal(name, L"Document");
+    }
 };
 
 /// <summary>
@@ -466,6 +514,7 @@ Result ParseIni(const std::wstring& text, Ini& ini, size_t* errorLine = NULL, In
 {
     size_t offset = 0, lineNumber = 0;
     bool inTarget = false;
+    bool commonDocument = false;
     std::wstring line;
     for (;;) {
         const size_t lineStart = offset;
@@ -483,7 +532,9 @@ Result ParseIni(const std::wstring& text, Ini& ini, size_t* errorLine = NULL, In
                 section.pattern = Trim(heading.substr(separator + 1));
                 if (section.pattern.empty()) break;
             }
-            inTarget = location && section.pattern.empty() && Equal(section.name, location->section);
+            commonDocument = section.IsCommonDocument();
+            inTarget = location && section.pattern.empty() && Equal(section.name, location->section) &&
+                       (!commonDocument || location->sectionEnd == std::wstring::npos);
             if (inTarget) location->sectionEnd = offset;
             ini.push_back(std::move(section));
             continue;
@@ -494,9 +545,12 @@ Result ParseIni(const std::wstring& text, Ini& ini, size_t* errorLine = NULL, In
         const std::wstring key = Trim(line.substr(0, separator));
         if (key.empty()) break;
         const std::wstring value = Trim(line.substr(separator + 1));
-        // 同じキーがこのセクションに複数ある場合は、後の行で値を上書きする。
-        ini.back().values[key] = value;
-        if (inTarget && Equal(key, location->key)) {
+        bool effective = true;
+        if (commonDocument)
+            effective = ini.back().values.emplace(key, value).second;
+        else
+            ini.back().values[key] = value;
+        if (effective && inTarget && Equal(key, location->key)) {
             // 等号の後の空白と行末の空白は、値を差し替えるときに保持する。
             size_t start = text.find(L'=', lineStart) + 1;
             while (start < offset && (text[start] == L' ' || text[start] == L'\t')) ++start;
@@ -527,7 +581,7 @@ Result ReadIni(const std::wstring& path, Ini& ini)
 }
 
 /// <summary>
-/// 対象ファイルに一致する設定を先に追加してから、通常の Document の値を補う。
+/// 対象ファイルに一致する設定を記載順に追加してから、通常の Document の値を補う。
 /// </summary>
 /// <param name="ini">読み込み済みの INI セクション。</param>
 /// <param name="filename">パターンと照合するファイル名。ファイル別 INI の場合は NULL。</param>
@@ -536,16 +590,18 @@ void CollectDocumentValues(const Ini& ini, const std::wstring* filename, IniValu
 {
     // ファイル別 INI には照合用のファイル名を渡さないため、通常の Document だけが対象となる。
     if (filename) {
-        for (Ini::const_reverse_iterator section = ini.rbegin(); section != ini.rend(); ++section) {
-            if (Equal(section->name, L"Document") && !section->pattern.empty() &&
-                Matches(section->pattern, *filename)) {
-                values.insert(section->values.begin(), section->values.end());
+        for (const auto& section : ini) {
+            if (Equal(section.name, L"Document") && !section.pattern.empty() &&
+                Matches(section.pattern, *filename)) {
+                values.insert(section.values.begin(), section.values.end());
             }
         }
     }
-    for (Ini::const_reverse_iterator section = ini.rbegin(); section != ini.rend(); ++section) {
-        if (Equal(section->name, L"Document") && section->pattern.empty())
-            values.insert(section->values.begin(), section->values.end());
+    for (const auto& section : ini) {
+        if (section.IsCommonDocument()) {
+            values.insert(section.values.begin(), section.values.end());
+            break;
+        }
     }
 }
 
@@ -620,8 +676,39 @@ bool ParseRgbColor(const std::wstring& value, DWORD& result)
     return true;
 }
 
+
+bool IsDocumentResourceFile(HANDLE file)
+{
+    FILE_STANDARD_INFO info = {};
+    if (GetFileType(file) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) || info.Directory)
+        return false;
+
+    const DWORD modes[] = { VOLUME_NAME_DOS, VOLUME_NAME_GUID };
+    for (size_t i = 0; i < _countof(modes); ++i) {
+        const DWORD length = GetFinalPathNameByHandleW(file, NULL, 0, modes[i]);
+        if (!length) continue;
+        std::wstring path(length, L'\0');
+        const DWORD copied = GetFinalPathNameByHandleW(file, &path[0], length, modes[i]);
+        if (!copied || copied >= length) continue;
+        path.resize(copied);
+        size_t root = std::wstring::npos;
+        if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
+            const size_t server = path.find(L'\\', 8);
+            if (server != std::wstring::npos) root = path.find(L'\\', server + 1);
+        } else if (path.compare(0, 11, L"\\\\?\\Volume{") == 0) {
+            root = path.find(L'\\', 11);
+        } else if (path.size() > 6 && path.compare(0, 4, L"\\\\?\\") == 0 && path[5] == L':' && path[6] == L'\\') {
+            root = 6;
+        }
+        if (root != std::wstring::npos && root + 1 < path.size() && path.back() != L'\\' &&
+            path.find(L':', root + 1) == std::wstring::npos) return true;
+    }
+    return false;
+}
+
 Result ReadBytes(const std::wstring& path, std::vector<char>& bytes, bool& missing,
-                 FILETIME* lastWrite)
+                 FILETIME* lastWrite, DWORD maxBytes, bool resource)
 {
     missing = false;
     FileHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -631,15 +718,35 @@ Result ReadBytes(const std::wstring& path, std::vector<char>& bytes, bool& missi
         missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
         return ReadError;
     }
+    if (resource && !IsDocumentResourceFile(file.value)) return ReadError;
     LARGE_INTEGER length;
     if (!GetFileSizeEx(file.value, &length)) return ReadError;
-    if (length.QuadPart < 0 || length.QuadPart > kMaxInputBytes) return InvalidData;
+    if (length.QuadPart < 0 || length.QuadPart > maxBytes) return InvalidData;
     const DWORD size = static_cast<DWORD>(length.QuadPart);
     bytes.resize(size);
     DWORD read = 0;
     if (size && (!ReadFile(file.value, &bytes[0], size, &read, NULL) || read != size)) return ReadError;
     if (lastWrite && !GetFileTime(file.value, NULL, NULL, lastWrite)) *lastWrite = FILETIME();
     return Success;
+}
+
+bool WriteBytesAtomically(const std::wstring& path, const void* bytes, DWORD size, bool replace)
+{
+    GUID id;
+    wchar_t suffix[40];
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, _countof(suffix))) return false;
+
+    const std::wstring temporary = path + L"." + suffix + L".tmp";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL saved = WriteFile(file, bytes, size, &written, NULL) && written == size && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (saved && MoveFileExW(temporary.c_str(), path.c_str(),
+        MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return true;
+
+    DeleteFileW(temporary.c_str());
+    return false;
 }
 
 std::wstring FullPath(const std::wstring& path)
@@ -682,14 +789,128 @@ bool SupportsExtension(const std::vector<std::wstring>& extensions, const std::w
     return false;
 }
 
+namespace {
+
+/// <summary>
+/// 形式ごとの INI キーと、対応する拡張子一覧。
+/// </summary>
+struct ExtensionField {
+    const wchar_t* key;
+    DocumentFormat format;
+    std::vector<std::wstring> PluginSettings::*values;
+};
+
+/// <summary>
+/// Susie への登録順に並べた形式別の拡張子設定。
+/// </summary>
+const ExtensionField extensionFields[] = {
+    { L"PlainTextExtensions", DocumentFormat::PlainText, &PluginSettings::plainTextExtensions },
+    { L"MarkdownExtensions", DocumentFormat::Markdown, &PluginSettings::markdownExtensions },
+    { L"HtmlExtensions", DocumentFormat::Html, &PluginSettings::htmlExtensions }
+};
+
+/// <summary>
+/// 旧 Extensions の値を形式別に分ける。形式別の指定がある欄には旧設定を使わない。
+/// </summary>
+bool ReadLegacyExtensions(const IniValues& plugin, PluginSettings& settings)
+{
+    const auto entry = plugin.find(L"Extensions");
+    if (entry == plugin.end()) return true;
+
+    bool needed = false;
+    for (const auto& field : extensionFields)
+        if (plugin.find(field.key) == plugin.end()) needed = true;
+    if (!needed) return true;
+
+    std::vector<std::wstring> legacy;
+    if (entry->second.empty() || !ExtensionList(entry->second, legacy)) return false;
+    settings.plainTextExtensions.clear();
+    settings.markdownExtensions.clear();
+    settings.htmlExtensions.clear();
+    for (const auto& extension : legacy) {
+        if (Equal(extension, L"md")) {
+            settings.markdownExtensions.push_back(extension);
+        } else if (Equal(extension, L"html") || Equal(extension, L"htm")) {
+            settings.htmlExtensions.push_back(extension);
+        } else {
+            settings.plainTextExtensions.push_back(extension);
+        }
+    }
+    return true;
+}
+
+/// <summary>
+/// UI と実行時が同じ形式判定を使えるよう、形式別の拡張子と重複を検証する。
+/// </summary>
+bool ReadExtensions(const IniValues& plugin, PluginSettings& settings, SpiIniError& error)
+{
+    PluginSettings parsed;
+    if (!ReadLegacyExtensions(plugin, parsed)) {
+        error = { SpiIniErrorType::PluginValue, 0, L"Extensions" };
+        return false;
+    }
+    for (const auto& field : extensionFields) {
+        const auto entry = plugin.find(field.key);
+        if (entry == plugin.end()) continue;
+        std::wstring repeated;
+        if (!ExtensionList(entry->second, parsed.*field.values, &repeated)) {
+            error = repeated.empty() ? SpiIniError{ SpiIniErrorType::PluginValue, 0, field.key }
+                : SpiIniError{ SpiIniErrorType::DuplicateExtension, 0, field.key, repeated };
+            return false;
+        }
+    }
+    for (size_t i = 0; i < _countof(extensionFields); ++i) {
+        const auto& field = extensionFields[i];
+        for (const auto& extension : parsed.*field.values) {
+            for (size_t j = 0; j < i; ++j) {
+                const auto& other = extensionFields[j];
+                const auto& list = parsed.*other.values;
+                if (std::any_of(list.begin(), list.end(), [&extension](const std::wstring& candidate) {
+                    return Equal(extension, candidate);
+                })) {
+                    error = { SpiIniErrorType::DuplicateExtension, 0, field.key, extension, other.key };
+                    return false;
+                }
+            }
+        }
+    }
+
+    for (const auto& field : extensionFields)
+        settings.*field.values = std::move(parsed.*field.values);
+    return true;
+}
+
+}
+
+DocumentFormat FormatForPath(const PluginSettings& settings, const std::wstring& path)
+{
+    for (const auto& field : extensionFields)
+        if (SupportsExtension(settings.*field.values, path)) return field.format;
+    return DocumentFormat::Unsupported;
+}
+
 bool ReadSpiIniValues(const std::wstring& text, bool plugin, const std::vector<std::wstring>& keys,
                       std::vector<std::wstring>& values)
 {
     Ini ini;
     if (values.size() != keys.size() || ParseIni(text, ini) != Success) return false;
     IniValues effective;
-    if (plugin) effective = PluginValues(ini);
-    else CollectDocumentValues(ini, NULL, effective);
+    if (plugin) {
+        effective = PluginValues(ini);
+        PluginSettings legacy;
+        if (effective.find(L"Extensions") != effective.end() && ReadLegacyExtensions(effective, legacy)) {
+            for (const auto& field : extensionFields) {
+                std::wstring value;
+                for (const auto& extension : legacy.*field.values) {
+                    if (!value.empty()) value += L',';
+                    value += extension;
+                }
+                effective.emplace(field.key, std::move(value));
+            }
+        }
+    } else {
+        CollectDocumentValues(ini, NULL, effective);
+    }
     for (size_t i = 0; i < keys.size(); ++i) {
         const IniValues::const_iterator value = effective.find(keys[i]);
         if (value != effective.end()) values[i] = value->second;
@@ -728,7 +949,7 @@ bool UpdateSpiIniValue(std::wstring& text, bool plugin, const std::wstring& key,
     return true;
 }
 
-bool ValidateSpiIni(const std::wstring& text, std::vector<std::wstring>& extensions,
+bool ValidateSpiIni(const std::wstring& text, PluginSettings& pluginSettings,
                     SpiIniError& error, Settings* documentSettings)
 {
     Ini ini;
@@ -737,14 +958,25 @@ bool ValidateSpiIni(const std::wstring& text, std::vector<std::wstring>& extensi
         error = { SpiIniErrorType::Syntax, errorLine, std::wstring() };
         return false;
     }
-    std::vector<std::wstring> registered = { L"txt", L"md" };
+    PluginSettings configured;
     const IniValues plugin = PluginValues(ini);
+    if (!ReadExtensions(plugin, configured, error)) return false;
     for (IniValues::const_iterator option = plugin.begin(); option != plugin.end(); ++option) {
         std::wstring extension;
         bool valid = true;
-        if (Equal(option->first, L"Extensions")) valid = ExtensionList(option->second, registered);
-        else if (Equal(option->first, L"FileIniExtension") || Equal(option->first, L"FolderIniExtension"))
+        if (Equal(option->first, L"FileIniExtension") || Equal(option->first, L"FolderIniExtension"))
             valid = IniExtension(option->second, extension);
+        else if (Equal(option->first, L"StrictGetFileDestination")) {
+            configured.strictGetFileDestination = Equal(option->second, L"On");
+            valid = configured.strictGetFileDestination || Equal(option->second, L"Off");
+        } else if (Equal(option->first, L"MaxFileInputMiB")) {
+            DWORD bytes;
+            valid = MaxFileInputBytes(option->second, bytes);
+        } else if (Equal(option->first, L"MaxMemoryArchiveCount") ||
+                   Equal(option->first, L"MaxMemoryArchiveTotalMiB")) {
+            int limit;
+            valid = Number(option->second, 1, INT_MAX, limit);
+        }
         if (!valid) {
             error = { SpiIniErrorType::PluginValue, 0, option->first };
             return false;
@@ -766,63 +998,139 @@ bool ValidateSpiIni(const std::wstring& text, std::vector<std::wstring>& extensi
         return false;
     }
     if (documentSettings) *documentSettings = std::move(sample.settings);
-    extensions.swap(registered);
+    pluginSettings = std::move(configured);
     return true;
 }
 
-Result ReadRegisteredExtensions(const std::wstring& spiIniPath, std::vector<std::wstring>& extensions)
+Result ReadPluginSettings(const std::wstring& spiIniPath, PluginSettings& settings)
 {
     Ini spi;
     const Result status = ReadIni(spiIniPath, spi);
     if (status != Success) return status;
     const IniValues plugin = PluginValues(spi);
-    const IniValues::const_iterator option = plugin.find(L"Extensions");
-    return option == plugin.end() || ExtensionList(option->second, extensions) ? Success : InvalidData;
+    const IniValues::const_iterator strict = plugin.find(L"StrictGetFileDestination");
+    if (strict != plugin.end()) settings.strictGetFileDestination = Equal(strict->second, L"On");
+    SpiIniError error = {};
+    if (!ReadExtensions(plugin, settings, error)) return InvalidData;
+    if (strict != plugin.end() && !settings.strictGetFileDestination && !Equal(strict->second, L"Off"))
+        return InvalidData;
+    return Success;
 }
 
 Result ReadDocumentSettings(const std::wstring& spiIniPath, const std::wstring& documentPath,
-                            Settings& settings)
+                            Settings& settings, InputLimits* inputLimits, DocumentFormat format)
 {
-    // 他の INI のファイル名を決めるため、SPI のメタデータを先に読む。
-    // 文書設定のキーは、下の処理でファイル別 INI から優先順に取得する。
     Ini spi;
     Result status = ReadIni(spiIniPath, spi);
     if (status != Success) return status;
+
+    IniValues effective, stylesheetOrigins;
+    const auto collect = [&](const Ini& ini, const std::wstring* name, const std::wstring& origin,
+                             bool* rootBoundary = nullptr) {
+        IniValues values;
+        CollectDocumentValues(ini, name, values);
+        if (rootBoundary) {
+            // Root はこの INI の一致するセクションだけで判定し、次の階層には引き継がない。
+            *rootBoundary = false;
+            const auto root = values.find(L"Root");
+            if (root != values.end()) {
+                *rootBoundary = Equal(root->second, L"True");
+                if (!*rootBoundary && !Equal(root->second, L"False")) return InvalidData;
+                values.erase(root);
+            }
+        }
+        // キーが最初に採用された INI を、CSS の相対パスの起点として控える。
+        if (format == DocumentFormat::Html) {
+            for (const auto& field : stylesheetFields) {
+                if (values.find(field.key) != values.end())
+                    stylesheetOrigins.emplace(field.key, origin);
+            }
+        }
+        effective.insert(values.begin(), values.end());
+        return Success;
+    };
+    std::wstring filename;
+    InputLimits limits;
     const IniValues plugin = PluginValues(spi);
+    if (!documentPath.empty()) {
+        const auto maxFileInput = plugin.find(L"MaxFileInputMiB");
+        if (maxFileInput != plugin.end() && !MaxFileInputBytes(maxFileInput->second, limits.fileBytes))
+            return InvalidData;
+        std::wstring fileExtension = L".axtxt";
+        std::wstring folderExtension = L".axtxt";
+        const IniValues::const_iterator fileOption = plugin.find(L"FileIniExtension");
+        const IniValues::const_iterator folderOption = plugin.find(L"FolderIniExtension");
+        if (fileOption != plugin.end() && !IniExtension(fileOption->second, fileExtension)) return InvalidData;
+        if (folderOption != plugin.end() && !IniExtension(folderOption->second, folderExtension)) return InvalidData;
 
-    std::wstring fileExtension = L".axtxt";
-    std::wstring folderExtension = L".axtxt";
-    const IniValues::const_iterator fileOption = plugin.find(L"FileIniExtension");
-    const IniValues::const_iterator folderOption = plugin.find(L"FolderIniExtension");
-    if (fileOption != plugin.end() && !IniExtension(fileOption->second, fileExtension)) return InvalidData;
-    if (folderOption != plugin.end() && !IniExtension(folderOption->second, folderExtension)) return InvalidData;
-
-    const size_t separator = documentPath.find_last_of(L"\\/");
-    const size_t nameStart = separator == std::wstring::npos ? 0 : separator + 1;
-    const std::wstring filename = documentPath.substr(nameStart);
-    // 先に取得した値を残し、優先度の低い設定はまだ値がないキーだけを補う。
-    IniValues effective;
-    {
+        const size_t separator = documentPath.find_last_of(L"\\/");
+        const size_t nameStart = separator == std::wstring::npos ? 0 : separator + 1;
+        filename = documentPath.substr(nameStart);
+        // 先に取得した値を残し、優先度の低い設定はまだ値がないキーだけを補う。
+        const std::wstring fileIniPath = documentPath + fileExtension;
         Ini file;
-        status = ReadIni(documentPath + fileExtension, file);
+        status = ReadIni(fileIniPath, file);
         if (status != Success) return status;
-        CollectDocumentValues(file, NULL, effective);
-    }
-    {
-        Ini folder;
-        status = ReadIni(documentPath.substr(0, nameStart) + folderExtension, folder);
+        bool fileRoot;
+        status = collect(file, nullptr, fileIniPath, &fileRoot);
         if (status != Success) return status;
-        CollectDocumentValues(folder, &filename, effective);
+
+        PCWSTR rootEnd;
+        if (FAILED(PathCchSkipRoot(documentPath.c_str(), &rootEnd))) return InvalidData;
+        const size_t rootLength = static_cast<size_t>(rootEnd - documentPath.c_str());
+        if (!fileRoot) {
+            // ドライブまたは UNC 共有のルートを含め、文書パスの表記どおりに親をたどる。
+            for (size_t folderEnd = nameStart;;) {
+                const std::wstring folderIniPath = documentPath.substr(0, folderEnd) + folderExtension;
+                Ini folder;
+                status = ReadIni(folderIniPath, folder);
+                if (status != Success) return status;
+                bool folderRoot;
+                status = collect(folder, &filename, folderIniPath, &folderRoot);
+                if (status != Success) return status;
+                if (folderRoot || folderEnd <= rootLength) break;
+                const size_t previous = documentPath.find_last_of(L"\\/", folderEnd - 2);
+                if (previous == std::wstring::npos || previous + 1 < rootLength) break;
+                folderEnd = previous + 1;
+            }
+        }
+    } else {
+        const auto count = plugin.find(L"MaxMemoryArchiveCount");
+        const auto total = plugin.find(L"MaxMemoryArchiveTotalMiB");
+        int limit;
+        if (count != plugin.end()) {
+            if (!Number(count->second, 1, INT_MAX, limit)) return InvalidData;
+            limits.memoryArchiveCount = static_cast<size_t>(limit);
+        }
+        if (total != plugin.end()) {
+            if (!Number(total->second, 1, INT_MAX, limit)) return InvalidData;
+            limits.memoryArchiveBytes = static_cast<ULONGLONG>(limit) * (1024 * 1024);
+        }
     }
-    CollectDocumentValues(spi, &filename, effective);
+    collect(spi, documentPath.empty() ? nullptr : &filename, spiIniPath);
 
     // 削除されたキーや検証途中の値が残らないよう、新しい設定を作ってから反映する。
     Settings resolved;
-    for (IniValues::const_iterator key = effective.begin(); key != effective.end(); ++key) {
-        if (!DocumentOption(key->first, key->second, resolved)) return InvalidData;
+    for (const auto& field : stylesheetFields) {
+        const auto value = effective.find(field.key);
+        if (value == effective.end()) continue;
+        if (format == DocumentFormat::Html) {
+            if (!DocumentOption(field.key, value->second, resolved)) return InvalidData;
+            auto& path = resolved.*field.path;
+            if (!path.empty()) {
+                const auto& iniPath = stylesheetOrigins.at(field.key);
+                // 形式が正しくてもファイルパスに解決できない CSS は適用しない。
+                path = FullPath(iniPath.substr(0, iniPath.find_last_of(L"\\/") + 1) + path);
+            }
+        }
+        effective.erase(value);
+    }
+    for (const auto& key : effective) {
+        if (!DocumentOption(key.first, key.second, resolved)) return InvalidData;
     }
     if (!ValidPageDimensions(resolved)) return InvalidData;
     settings = std::move(resolved);
+    if (inputLimits) *inputLimits = limits;
     return Success;
 }
 

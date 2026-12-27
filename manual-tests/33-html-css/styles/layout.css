@@ -1,0 +1,7 @@
+@import "nested/print.css" print;
+
+body { color: #172a3a; font: 17px "Yu Gothic", sans-serif; }
+h1 { font-size: 22px; }
+p { margin: 8px 0; padding: 8px; }
+.image { padding-right: 65px; }
+.rejected { background: #edf2f5; }

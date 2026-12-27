@@ -1,4 +1,6 @@
 /bin/
 /obj/
 /out/
+/dist/
+/tests/vendor/runspx/
 *.user

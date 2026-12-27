@@ -31,11 +31,11 @@ Result ShowDocumentPreview(HINSTANCE module, HWND parent, const Settings& settin
 /// <param name="module">ダイアログリソースを持つ SPI のハンドル。</param>
 /// <param name="parent">ホストの親ウィンドウ。</param>
 /// <param name="path">保存先の INI のパス。</param>
-/// <param name="extensions">保存に成功した場合に更新後の拡張子一覧を受け取る。</param>
+/// <param name="pluginSettings">保存に成功した場合に更新後のプラグイン設定を受け取る。</param>
 /// <returns>
 /// OK で閉じた場合は Success、キャンセルした場合は Cancelled、表示できない場合はエラー。
 /// </returns>
 Result EditSpiConfiguration(HINSTANCE module, HWND parent, const std::wstring& path,
-                            std::vector<std::wstring>& extensions);
+                            PluginSettings& pluginSettings);
 
 }

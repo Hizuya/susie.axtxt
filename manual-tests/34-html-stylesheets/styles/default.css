@@ -1,0 +1,7 @@
+@import "parts/print.css";
+
+body { color: #223344; font: 18px "Yu Gothic", sans-serif; }
+h1 { margin: 0 0 12px; font-size: 25px; }
+p { margin: 6px 0; padding: 7px 10px; }
+.author { background-color: #dbeedf; }
+.picture { padding-right: 76px; }

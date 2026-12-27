@@ -1,9 +1,12 @@
 ﻿#include "configuration.h"
+#include "html.h"
 #include "resource.h"
 #include <winver.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <new>
 #include <limits>
@@ -13,50 +16,63 @@ namespace {
 using namespace axtxt;
 
 /// <summary>
-/// 仮想 BMP ごとにホストへ返す x86 Susie ABI の構造体。
+/// 仮想 BMP ごとにホストへ返す Susie ABI の構造体。
 /// </summary>
-struct FileInfo {
+// TORO 氏の .sph 仕様では4項目が64ビットになり、末尾に4バイトの余白が付く。
+#pragma pack(push, 1)
+template<typename Char>
+struct ArchiveEntry {
     char method[8];
-    DWORD position;
-    DWORD compressedSize;
-    DWORD fileSize;
-    DWORD timestamp;
-    char path[200];
-    char filename[200];
+    ULONG_PTR position;
+    ULONG_PTR compressedSize;
+    ULONG_PTR fileSize;
+    ULONG_PTR timestamp;
+    Char path[200];
+    Char filename[200];
     DWORD crc;
+#ifdef _WIN64
+    char padding[4];
+#endif
 };
+#pragma pack(pop)
 
-static_assert(sizeof(void*) == 4, "AXTXT uses the x86 Susie ABI.");
-static_assert(sizeof(FileInfo) == 428 && offsetof(FileInfo, filename) == 224,
+using FileInfo = ArchiveEntry<char>;
+using FileInfoW = ArchiveEntry<wchar_t>;
+
+static_assert(sizeof(FileInfo) == (sizeof(void*) == 8 ? 448 : 428) &&
+              offsetof(FileInfo, filename) == (sizeof(void*) == 8 ? 240 : 224),
               "Unexpected Susie fileInfo layout.");
+static_assert(sizeof(FileInfoW) == (sizeof(void*) == 8 ? 848 : 828) &&
+              offsetof(FileInfoW, filename) == (sizeof(void*) == 8 ? 440 : 424),
+              "Unexpected Susie fileInfoW layout.");
 
 /// <summary>
 /// ホストがゼロ以外を返した場合は処理を中断する。
 /// </summary>
-typedef int (WINAPI *ProgressCallback)(int current, int total, long data);
+typedef int (WINAPI *ProgressCallback)(int current, int total, LONG_PTR data);
 
 /// <summary>
 /// この SPI のモジュールハンドル。実際のファイル名から SPI の INI のパスを決める。
 /// </summary>
 HMODULE moduleHandle;
 /// <summary>
-/// SPI を読み込んだ後、設定画面や公開 API が最初に参照するときに拡張子一覧を初期化する。
+/// SPI を読み込んだ後、設定画面や公開 API が最初に参照するときにプラグイン設定を初期化する。
 /// </summary>
-INIT_ONCE registrationOnce = INIT_ONCE_STATIC_INIT;
+INIT_ONCE pluginSettingsOnce = INIT_ONCE_STATIC_INIT;
 /// <summary>
-/// GetPluginInfo が返し、IsSupported が参照する拡張子一覧。
+/// 設定画面で変更できる、公開 API 用のプラグイン設定。
 /// </summary>
-std::vector<std::wstring> registeredExtensions;
+PluginSettings pluginSettings;
 /// <summary>
-/// 設定保存による拡張子一覧の更新と、公開 API からの参照を排他する。
+/// 設定保存による更新と、公開 API からの参照を排他する。
 /// </summary>
-SRWLOCK registrationLock = SRWLOCK_INIT;
+SRWLOCK pluginSettingsLock = SRWLOCK_INIT;
 /// <summary>
 /// 同じ SPI の設定ダイアログを同時に複数開かないようにする。
 /// </summary>
 SRWLOCK settingsDialogLock = SRWLOCK_INIT;
 /// <summary>
-/// cachedPath と cachedDocument へのアクセスを保護する。
+/// cachedPath、cachedFormat、cachedDocument へのアクセスを保護する。
 /// </summary>
 SRWLOCK cacheLock = SRWLOCK_INIT;
 /// <summary>
@@ -64,9 +80,27 @@ SRWLOCK cacheLock = SRWLOCK_INIT;
 /// </summary>
 std::wstring cachedPath;
 /// <summary>
-/// 文字コード変換済みの本文、Markdown の表示ブロック、ページ境界を呼び出し間で保持する。
+/// キャッシュした文書を読み取ったときの形式。
+/// </summary>
+DocumentFormat cachedFormat = DocumentFormat::Unsupported;
+/// <summary>
+/// 本文、Markdown の表示ブロックまたは HTML の組版結果、ページ境界を呼び出し間で保持する。
 /// </summary>
 std::shared_ptr<const Document> cachedDocument;
+
+/// <summary>
+/// メモリー書庫の改ページ結果と、後続の呼び出しの照合に使う入力のコピー。
+/// ホスト側のアドレスは識別にだけ使い、呼び出しが終わった後は参照しない。
+/// </summary>
+struct MemoryArchive {
+    ULONG_PTR address;
+    std::vector<char> bytes;
+    Document document;
+};
+
+using MemoryArchivePtr = std::shared_ptr<const MemoryArchive>;
+SRWLOCK memoryArchivesLock = SRWLOCK_INIT;
+std::vector<MemoryArchivePtr> memoryArchives;
 
 /// <summary>
 /// Susie ABI を通じてホストへ返すまで、移動可能な HLOCAL を所有する。
@@ -232,7 +266,7 @@ INT_PTR CALLBACK AboutDialog(HWND dialog, UINT message, WPARAM parameter, LPARAM
 }
 
 /// <summary>
-/// SPI の INI から拡張子一覧を初期化する。組み込みの既定は TXT とする。
+/// SPI の INI からプラグイン設定を初期化する。
 /// </summary>
 /// <returns>
 /// 初期化が完了した場合は TRUE、例外が発生した場合は FALSE。
@@ -240,12 +274,12 @@ INT_PTR CALLBACK AboutDialog(HWND dialog, UINT message, WPARAM parameter, LPARAM
 /// <remarks>
 /// InitOnceExecuteOnce のコールバック引数は使用しない。
 /// </remarks>
-BOOL CALLBACK LoadRegistration(PINIT_ONCE, PVOID, PVOID*)
+BOOL CALLBACK LoadPluginSettings(PINIT_ONCE, PVOID, PVOID*)
 {
     try {
-        std::vector<std::wstring> extensions = { L"txt", L"md" };
-        ReadRegisteredExtensions(IniPath(), extensions);
-        registeredExtensions.swap(extensions);
+        PluginSettings settings;
+        ReadPluginSettings(IniPath(), settings);
+        pluginSettings = std::move(settings);
         return TRUE;
     } catch (...) {
         return FALSE;
@@ -253,32 +287,32 @@ BOOL CALLBACK LoadRegistration(PINIT_ONCE, PVOID, PVOID*)
 }
 
 /// <summary>
-/// 拡張子一覧にアクセスする前に、一度だけ行う登録処理の完了を待つ。
+/// プラグイン設定にアクセスする前に、一度だけ行う読み込みの完了を待つ。
 /// </summary>
 /// <returns>
-/// 登録済みの拡張子一覧を利用できる場合は true。
+/// プラグイン設定を利用できる場合は true。
 /// </returns>
-bool HaveRegistration()
+bool HavePluginSettings()
 {
-    return InitOnceExecuteOnce(&registrationOnce, LoadRegistration, NULL, NULL) != FALSE;
+    return InitOnceExecuteOnce(&pluginSettingsOnce, LoadPluginSettings, NULL, NULL) != FALSE;
 }
 
 /// <summary>
-/// 初期化済みの拡張子一覧で、文書のパスが対象かを確認する。
+/// 初期化済みの拡張子一覧から、文書の形式を判断する。
 /// </summary>
 /// <param name="path">判定する文書のパス。</param>
 /// <returns>
-/// 拡張子が登録済みの場合は true。
+/// 登録されている文書形式。該当しない拡張子の場合は Unsupported。
 /// </returns>
-bool IsRegisteredPath(const std::wstring& path)
+DocumentFormat RegisteredFormat(const std::wstring& path)
 {
-    AcquireSRWLockShared(&registrationLock);
-    const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> lock(&registrationLock, ReleaseSRWLockShared);
-    return SupportsExtension(registeredExtensions, path);
+    AcquireSRWLockShared(&pluginSettingsLock);
+    const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> lock(&pluginSettingsLock, ReleaseSRWLockShared);
+    return FormatForPath(pluginSettings, path);
 }
 
 /// <summary>
-/// SPI の設定画面を開き、保存した拡張子一覧を次の公開 API 呼び出しに反映する。
+/// SPI の設定画面を開き、保存したプラグイン設定を次の公開 API 呼び出しに反映する。
 /// </summary>
 /// <param name="parent">ホストの親ウィンドウ。</param>
 /// <returns>
@@ -289,13 +323,13 @@ Result ShowConfiguration(HWND parent)
     if (!TryAcquireSRWLockExclusive(&settingsDialogLock)) return Cancelled;
     const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)> lock(
         &settingsDialogLock, ReleaseSRWLockExclusive);
-    if (!HaveRegistration()) return OutOfMemory;
-    std::vector<std::wstring> extensions;
-    const Result status = EditSpiConfiguration(moduleHandle, parent, IniPath(), extensions);
-    if (status == Success && !extensions.empty()) {
-        AcquireSRWLockExclusive(&registrationLock);
-        registeredExtensions.swap(extensions);
-        ReleaseSRWLockExclusive(&registrationLock);
+    if (!HavePluginSettings()) return OutOfMemory;
+    PluginSettings settings;
+    const Result status = EditSpiConfiguration(moduleHandle, parent, IniPath(), settings);
+    if (status == Success) {
+        AcquireSRWLockExclusive(&pluginSettingsLock);
+        pluginSettings = std::move(settings);
+        ReleaseSRWLockExclusive(&pluginSettingsLock);
     }
     return status == Cancelled ? Success : status;
 }
@@ -307,14 +341,15 @@ Result ShowConfiguration(HWND parent)
 /// <param name="buffer">コピー先のバッファ。</param>
 /// <param name="capacity">終端の NUL を含むバッファ容量。1 以上を指定する。</param>
 /// <returns>
-/// 終端の NUL を除いた、コピーしたバイト数。
+/// 終端の NUL を除いた、コピーした文字単位の数。
 /// </returns>
-int CopyInfo(const char* text, LPSTR buffer, int capacity)
+template<typename Char>
+int CopyInfo(const Char* text, Char* buffer, int capacity)
 {
-    const int length = static_cast<int>(strlen(text));
+    const int length = static_cast<int>(std::char_traits<Char>::length(text));
     const int count = length < capacity ? length : capacity - 1;
-    memcpy(buffer, text, count);
-    buffer[count] = '\0';
+    std::char_traits<Char>::copy(buffer, text, count);
+    buffer[count] = 0;
     return count;
 }
 
@@ -327,12 +362,12 @@ int CopyInfo(const char* text, LPSTR buffer, int capacity)
 /// <returns>
 /// コピーしたバイト数。文字列が空か、変換できなければゼロ。
 /// </returns>
-int CopyInfo(const std::wstring& text, LPSTR buffer, int capacity)
+int CopyInfo(LPCWSTR text, LPSTR buffer, int capacity)
 {
-    const int bytes = WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, NULL, 0, NULL, NULL);
+    const int bytes = WideCharToMultiByte(CP_ACP, 0, text, -1, NULL, 0, NULL, NULL);
     if (bytes <= 1) return 0;
     std::vector<char> ansi(bytes);
-    if (!WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, ansi.data(), bytes, NULL, NULL)) return 0;
+    if (!WideCharToMultiByte(CP_ACP, 0, text, -1, ansi.data(), bytes, NULL, NULL)) return 0;
     return CopyInfo(ansi.data(), buffer, capacity);
 }
 
@@ -350,13 +385,37 @@ bool PageName(char (&name)[200], DWORD position)
 }
 
 /// <summary>
+/// 仮想書庫の項目名を UTF-16 で組み立てる。
+/// </summary>
+bool PageName(wchar_t (&name)[200], DWORD position)
+{
+    return swprintf_s(name, L"page%06lu.bmp", position) > 0;
+}
+
+/// <summary>
+/// ANSI の Susie API が受け取ったパスを UTF-16 に変換する。
+/// </summary>
+std::wstring HostPath(LPCSTR path)
+{
+    return AnsiPath(path);
+}
+
+/// <summary>
+/// Unicode の Susie API が受け取ったパスを内部の文字列にする。
+/// </summary>
+std::wstring HostPath(LPCWSTR path)
+{
+    return path ? std::wstring(path) : std::wstring();
+}
+
+/// <summary>
 /// Windows のファイル時刻を、Susie の書庫項目に格納する秒単位の値に変換する。
 /// </summary>
 /// <param name="lastWrite">元ファイルの Windows 更新日時。</param>
 /// <returns>
-/// Unix エポックからの秒数。DWORD の範囲外の場合はゼロ。
+/// Unix エポックからの秒数。対象の Susie ABI で表現できない場合はゼロ。
 /// </returns>
-DWORD ArchiveTimestamp(const FILETIME& lastWrite)
+ULONG_PTR ArchiveTimestamp(const FILETIME& lastWrite)
 {
     // Windows と Unix の基準時刻の差を 100 ナノ秒単位で表した値。
     const ULONGLONG unixEpoch = 116444736000000000ULL;
@@ -366,23 +425,27 @@ DWORD ArchiveTimestamp(const FILETIME& lastWrite)
     ticks.HighPart = lastWrite.dwHighDateTime;
     if (ticks.QuadPart < unixEpoch) return 0;
     const ULONGLONG seconds = (ticks.QuadPart - unixEpoch) / ticksPerSecond;
-    return seconds <= MAXDWORD ? static_cast<DWORD>(seconds) : 0;
+    return seconds <= (std::numeric_limits<ULONG_PTR>::max)() ? static_cast<ULONG_PTR>(seconds) : 0;
 }
 
 /// <summary>
 /// 生成する BMP 1枚分の固定長メタデータを設定する。
 /// </summary>
 /// <param name="info">項目情報の格納先。</param>
-/// <param name="position">1 始まりのページ番号。</param>
+/// <param name="page">1 始まりのページ番号。</param>
 /// <param name="document">ページのサイズと更新日時を持つ文書。</param>
-void DescribePage(FileInfo& info, DWORD position, const Document& document)
+/// <param name="memory">メモリー入力の書庫。ディスク入力では NULL。</param>
+template<typename Char>
+void DescribePage(ArchiveEntry<Char>& info, DWORD page, const Document& document, const MemoryArchive* memory)
 {
     ZeroMemory(&info, sizeof(info));
     strcpy_s(info.method, "stored");
-    info.position = position;
-    info.compressedSize = info.fileSize = BitmapSize(document.settings);
+    info.position = memory ? page - 1 : page;
+    info.fileSize = BitmapSize(document.settings);
+    // メモリー入力では position バイト進めたポインターと、残りのバイト数をホストに指定させる。
+    info.compressedSize = memory ? memory->bytes.size() - info.position : info.fileSize;
     info.timestamp = document.timestamp;
-    PageName(info.filename, position);
+    PageName(info.filename, page);
 }
 
 /// <summary>
@@ -396,30 +459,38 @@ void DescribePage(FileInfo& info, DWORD position, const Document& document)
 /// </returns>
 Result OpenDocument(const std::wstring& path, bool reload, std::shared_ptr<const Document>& result)
 {
-    if (!HaveRegistration()) return OutOfMemory;
-    if (!IsRegisteredPath(path)) return Unsupported;
+    if (!HavePluginSettings()) return OutOfMemory;
+    const DocumentFormat format = RegisteredFormat(path);
+    if (format == DocumentFormat::Unsupported) return Unsupported;
     // 個別ページの要求ではキャッシュを使い、新たな書庫一覧の要求では本文と設定を読み直す。
     if (!reload) {
         AcquireSRWLockShared(&cacheLock);
-        if (cachedDocument && Equal(cachedPath, path)) result = cachedDocument;
+        if (cachedDocument && cachedFormat == format && Equal(cachedPath, path)) result = cachedDocument;
         ReleaseSRWLockShared(&cacheLock);
         if (result) return Success;
     }
 
     // 他の呼び出しが既存の文書データを使い続けられるよう、差し替え用のデータはロックの外で作る。
     std::shared_ptr<Document> document = std::make_shared<Document>();
-    Result status = ReadDocumentSettings(IniPath(), path, document->settings);
+    InputLimits limits;
+    Result status = ReadDocumentSettings(IniPath(), path, document->settings, &limits, format);
     if (status != Success) return status;
     {
         std::vector<char> bytes;
         bool missing;
         FILETIME lastWrite = {};
-        status = ReadBytes(path, bytes, missing, &lastWrite);
+        status = ReadBytes(path, bytes, missing, &lastWrite, limits.fileBytes);
         if (status != Success) return status;
-        if (!DecodeText(bytes, document->settings.encoding, document->settings.priority, document->text)) return InvalidData;
+        if (format == DocumentFormat::Html) {
+            document->sourcePath = path;
+            status = ReadHtml(*document, bytes);
+            if (status != Success) return status;
+        } else if (!DecodeText(bytes, document->settings.encoding, document->settings.priority, document->text)) {
+            return InvalidData;
+        }
         document->timestamp = ArchiveTimestamp(lastWrite);
     }
-    if (Equal(path.substr(path.find_last_of(L'.')), L".md")) {
+    if (format == DocumentFormat::Markdown) {
         document->sourcePath = path;
         status = ParseMarkdown(*document);
         if (status != Success) return status;
@@ -431,6 +502,7 @@ Result OpenDocument(const std::wstring& path, bool reload, std::shared_ptr<const
     std::wstring key = path;
     AcquireSRWLockExclusive(&cacheLock);
     cachedPath.swap(key);
+    cachedFormat = format;
     cachedDocument = document;
     ReleaseSRWLockExclusive(&cacheLock);
     result = document;
@@ -438,26 +510,134 @@ Result OpenDocument(const std::wstring& path, bool reload, std::shared_ptr<const
 }
 
 /// <summary>
+/// 入力形式 1 の呼び出しが渡すポインターとバイト数を検証する。
+/// 空の TXT を表すには、非 NULL のポインターとサイズ 0 を渡す。
+/// </summary>
+bool ValidMemoryInput(const void* source, LONG_PTR length)
+{
+    return source && length >= 0 && length <= kMaxInputBytes;
+}
+
+/// <summary>
+/// 最近の改ページ結果を、指定した件数と元の入力バイト数の合計まで保持する。
+/// </summary>
+void RememberMemoryArchive(const MemoryArchivePtr& archive, const InputLimits& limits)
+{
+    AcquireSRWLockExclusive(&memoryArchivesLock);
+    const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)> lock(
+        &memoryArchivesLock, ReleaseSRWLockExclusive);
+
+    const auto existing = std::find_if(memoryArchives.begin(), memoryArchives.end(),
+        [&archive](const MemoryArchivePtr& entry) { return entry->address == archive->address; });
+    if (existing == memoryArchives.end()) {
+        memoryArchives.insert(memoryArchives.begin(), archive);
+    } else {
+        std::rotate(memoryArchives.begin(), existing, existing + 1);
+        memoryArchives.front() = archive;
+    }
+
+    ULONGLONG remaining = limits.memoryArchiveBytes;
+    const size_t count = (std::min)(memoryArchives.size(), limits.memoryArchiveCount);
+    size_t keep = 0;
+    for (; keep < count && memoryArchives[keep]->bytes.size() <= remaining; ++keep)
+        remaining -= memoryArchives[keep]->bytes.size();
+    memoryArchives.resize(keep);
+}
+
+/// <summary>
+/// 一覧を取得したときのバッファ位置と、今回渡されたポインターからページを特定する。
+/// GetFile は position でずらしたポインターと残りバイト数を受け取る。
+/// コピーされたバッファは、渡された範囲で書庫を一意に特定できる場合に照合する。
+/// </summary>
+MemoryArchivePtr FindMemoryArchive(const void* source, size_t length, size_t& position, bool matchCopy)
+{
+    std::vector<MemoryArchivePtr> recent;
+    {
+        AcquireSRWLockShared(&memoryArchivesLock);
+        const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> lock(
+            &memoryArchivesLock, ReleaseSRWLockShared);
+        recent = memoryArchives;
+    }
+
+    const ULONG_PTR address = reinterpret_cast<ULONG_PTR>(source);
+    MemoryArchivePtr copied;
+    size_t copiedPosition = 0;
+    bool ambiguous = false;
+    for (const auto& archive : recent) {
+        if (!archive || length > archive->bytes.size()) continue;
+        const size_t offset = archive->bytes.size() - length;
+        if (offset >= archive->document.boundaries.size() - 1) continue;
+        const bool sameAddress = address >= archive->address && address - archive->address == offset;
+        if (!sameAddress && !matchCopy) continue;
+        if (length && memcmp(source, archive->bytes.data() + offset, length) != 0) continue;
+        if (sameAddress) {
+            position = offset;
+            return archive;
+        }
+        if (copied) ambiguous = true;
+        copied = archive;
+        copiedPosition = offset;
+    }
+    position = copiedPosition;
+    return ambiguous ? MemoryArchivePtr() : copied;
+}
+
+/// <summary>
+/// ファイル名を持たない入力をプレーンテキストとして読み込み、ページ境界を作る。
+/// </summary>
+Result OpenMemoryArchive(const void* source, LONG_PTR length, MemoryArchivePtr& result)
+{
+    if (!ValidMemoryInput(source, length)) return InvalidData;
+    auto archive = std::make_shared<MemoryArchive>();
+    archive->address = reinterpret_cast<ULONG_PTR>(source);
+    Document& document = archive->document;
+    document.timestamp = 0;
+    InputLimits limits;
+    Result status = ReadDocumentSettings(IniPath(), std::wstring(), document.settings, &limits);
+    if (status != Success) return status;
+    if (static_cast<ULONGLONG>(length) > limits.memoryArchiveBytes) return InvalidData;
+
+    const char* data = static_cast<const char*>(source);
+    archive->bytes.assign(data, data + length);
+    if (!DecodeText(archive->bytes, document.settings.encoding, document.settings.priority, document.text))
+        return InvalidData;
+    status = Paginate(document);
+    if (status != Success) return status;
+
+    // position として使うページ番号を、渡されたバイト範囲で表せることを確認する。
+    if (document.boundaries.size() - 2 > archive->bytes.size()) return InvalidData;
+    RememberMemoryArchive(archive, limits);
+    result = archive;
+    return Success;
+}
+
+/// <summary>
 /// 仮想書庫の項目配列を、末尾にゼロの終端項目を付けて返す。
 /// </summary>
-/// <param name="source">元ファイルの NUL 終端 ANSI パス。</param>
+/// <param name="source">元ファイルのパスまたはメモリー入力のポインター。</param>
+/// <param name="length">メモリー入力のバイト数。</param>
+/// <param name="memoryInput">メモリー入力の場合は true。</param>
 /// <param name="result">書庫一覧を格納した移動可能メモリのハンドルを受け取る。</param>
 /// <returns>
 /// 成功時は Success、文書を開けない場合や領域を確保できない場合は対応するエラー。
 /// </returns>
-int ArchiveInfo(LPCSTR source, HLOCAL* result)
+template<typename Char>
+int ArchiveInfo(const Char* source, LONG_PTR length, bool memoryInput, HLOCAL* result)
 {
+    MemoryArchivePtr archive;
     std::shared_ptr<const Document> document;
-    const Result status = OpenDocument(FullPath(AnsiPath(source)), true, document);
+    const Result status = memoryInput ? OpenMemoryArchive(source, length, archive)
+                                      : OpenDocument(FullPath(HostPath(source)), true, document);
+    if (archive) document = std::shared_ptr<const Document>(archive, &archive->document);
     if (status != Success) return status;
     // 最後の境界は EOF を示す位置であり、ページには含めない。
     const size_t count = document->boundaries.size() - 1;
-    if (count >= (std::numeric_limits<size_t>::max)() / sizeof(FileInfo)) return OutOfMemory;
-    LocalBuffer memory((count + 1) * sizeof(FileInfo));
-    FileInfo* entries = static_cast<FileInfo*>(memory.Data());
+    if (count >= (std::numeric_limits<size_t>::max)() / sizeof(ArchiveEntry<Char>)) return OutOfMemory;
+    LocalBuffer memory((count + 1) * sizeof(ArchiveEntry<Char>));
+    auto entries = static_cast<ArchiveEntry<Char>*>(memory.Data());
     if (!entries) return OutOfMemory;
     for (size_t page = 0; page < count; ++page)
-        DescribePage(entries[page], static_cast<DWORD>(page + 1), *document);
+        DescribePage(entries[page], static_cast<DWORD>(page + 1), *document, archive.get());
     *result = memory.Release();
     return Success;
 }
@@ -465,61 +645,112 @@ int ArchiveInfo(LPCSTR source, HLOCAL* result)
 /// <summary>
 /// 書庫内の正式な項目名を照合し、Susie のメタデータを設定する。
 /// </summary>
-/// <param name="source">元ファイルの NUL 終端 ANSI パス。</param>
+/// <param name="source">元ファイルのパスまたはメモリー入力のポインター。</param>
+/// <param name="length">ディスク入力ではゼロまたはページ番号。メモリー入力ではバイト数。</param>
 /// <param name="filename">照合する仮想 BMP の項目名。</param>
 /// <param name="flags">Susie のフラグ。0x80 が立っていれば大文字・小文字を無視する。</param>
 /// <param name="info">項目情報の格納先。</param>
 /// <returns>
 /// 成功時は Success、項目名が不正またはページが範囲外の場合は InvalidData。文書を開けない場合は対応するエラー。
 /// </returns>
-int LookupFile(LPCSTR source, LPCSTR filename, UINT flags, FileInfo* info)
+template<typename Char>
+int LookupFile(const Char* source, LONG_PTR length, const Char* filename, UINT flags, ArchiveEntry<Char>* info)
 {
+    const bool memoryInput = (flags & 7) == 1;
     // ページ番号を読み取る前に、接頭辞に続く文字が存在することを確認する。
-    if (strlen(filename) < 5) return InvalidData;
-    char* suffix;
-    const unsigned long number = strtoul(filename + 4, &suffix, 10);
-    if (number == 0 || suffix == filename + 4) return InvalidData;
-    char expected[200] = {};
+    const std::wstring name = HostPath(filename);
+    if (name.size() < 5) return InvalidData;
+    wchar_t* suffix;
+    const wchar_t* digits = name.c_str() + 4;
+    const unsigned long number = wcstoul(digits, &suffix, 10);
+    if (number == 0 || suffix == digits) return InvalidData;
+    if (!memoryInput && length != 0 && static_cast<ULONG_PTR>(length) != number) return InvalidData;
+    wchar_t expected[200];
     // 数値変換だけでは余分な文字を受理し得るため、項目名を正式な表記と比較する。
     if (!PageName(expected, number)) return InvalidData;
-    if (((flags & 0x80) ? _stricmp(filename, expected) : strcmp(filename, expected)) != 0)
-        return InvalidData;
+    if ((flags & 0x80) ? !Equal(name, expected) : name != expected) return InvalidData;
 
+    MemoryArchivePtr archive;
     std::shared_ptr<const Document> document;
-    const Result status = OpenDocument(FullPath(AnsiPath(source)), false, document);
-    if (status != Success) return status;
+    if (memoryInput) {
+        if (!ValidMemoryInput(source, length)) return InvalidData;
+        size_t position = 0;
+        archive = FindMemoryArchive(source, static_cast<size_t>(length), position, false);
+        if (!archive) {
+            const Result status = OpenMemoryArchive(source, length, archive);
+            if (status != Success) return status;
+        } else if (position != 0 && position != number - 1) {
+            return InvalidData;
+        }
+        document = std::shared_ptr<const Document>(archive, &archive->document);
+    } else {
+        const Result status = OpenDocument(FullPath(HostPath(source)), false, document);
+        if (status != Success) return status;
+    }
     if (number >= document->boundaries.size()) return InvalidData;
-    DescribePage(*info, number, *document);
+    DescribePage(*info, number, *document, archive.get());
     return Success;
 }
 
 /// <summary>
-/// 要求されたページだけを描画し、移動可能なメモリ上の BMP を返す。
+/// 要求されたページだけを描画し、メモリーまたはディスクに出力する。
 /// </summary>
-/// <param name="source">元ファイルの NUL 終端 ANSI パス。</param>
-/// <param name="position">1 始まりのページ番号。</param>
-/// <param name="output">BMP を格納した移動可能メモリのハンドルを受け取る。</param>
+/// <param name="source">元ファイルのパスまたはメモリー入力のポインター。</param>
+/// <param name="length">ディスク入力ではページ番号。メモリー入力では渡された範囲のバイト数。</param>
+/// <param name="memoryInput">メモリー入力の場合は true。</param>
+/// <param name="destination">メモリーハンドルの格納先、または出力先の NUL 終端ディレクトリ名。</param>
+/// <param name="memoryOutput">移動可能なメモリーに BMP を返す場合は true。</param>
 /// <param name="progress">進捗コールバック。不要な場合は NULL。</param>
 /// <param name="data">進捗コールバックに渡すホストの値。</param>
 /// <returns>
 /// 成功時は Success、コールバックが中断を要求した場合は Cancelled、その他の失敗時は対応するエラー。
 /// </returns>
-int ExtractPage(LPCSTR source, long position, HLOCAL* output, ProgressCallback progress, long data)
+template<typename Char>
+int ExtractPage(const Char* source, LONG_PTR length, bool memoryInput, Char* destination, bool memoryOutput,
+                ProgressCallback progress, LONG_PTR data)
 {
-    if (position < 1) return InvalidData;
+    HLOCAL* output = memoryOutput ? reinterpret_cast<HLOCAL*>(destination) : NULL;
+    if (output) *output = NULL;
+    if (memoryInput ? !ValidMemoryInput(source, length) : length < 1) return InvalidData;
     if (progress && progress(0, 1, data)) return Cancelled;
+
+    LONG_PTR position = length;
+    std::wstring sourcePath;
     std::shared_ptr<const Document> document;
-    Result status = OpenDocument(FullPath(AnsiPath(source)), false, document);
-    if (status != Success) return status;
+    if (memoryInput) {
+        size_t offset = 0;
+        const auto archive = FindMemoryArchive(source, static_cast<size_t>(length), offset, true);
+        if (!archive) return InvalidData;
+        position = static_cast<LONG_PTR>(offset + 1);
+        document = std::shared_ptr<const Document>(archive, &archive->document);
+    } else {
+        sourcePath = FullPath(HostPath(source));
+        const Result status = OpenDocument(sourcePath, false, document);
+        if (status != Success) return status;
+    }
     if (static_cast<size_t>(position) >= document->boundaries.size()) return InvalidData;
-    LocalBuffer bitmap(BitmapSize(document->settings));
+
+    const DWORD size = BitmapSize(document->settings);
+    LocalBuffer bitmap(size);
     if (!bitmap.Data()) return OutOfMemory;
-    status = RenderPage(*document, position - 1, static_cast<BYTE*>(bitmap.Data()));
+    const Result status = RenderPage(*document, position - 1, static_cast<BYTE*>(bitmap.Data()));
     if (status != Success) return status;
-    // ホストに所有権を渡す前に、最後の進捗通知で中断が指定されていないか確認する。
+    // 最後の進捗通知で中断された場合は、BMP を公開せず破棄する。
     if (progress && progress(1, 1, data)) return Cancelled;
-    *output = bitmap.Release();
-    return Success;
+
+    if (output) {
+        *output = bitmap.Release();
+        return Success;
+    }
+
+    std::wstring path = FullPath(HostPath(destination));
+    if (path.empty()) return WriteError;
+    if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+    wchar_t filename[200];
+    if (!PageName(filename, static_cast<DWORD>(position))) return InternalError;
+    path += filename;
+    if (Equal(path, sourcePath)) return WriteError;
+    return WriteBytesAtomically(path, bitmap.Data(), size, true) ? Success : WriteError;
 }
 
 }
@@ -548,64 +779,109 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
 /// <param name="buffer">情報の格納先。</param>
 /// <param name="capacity">終端の NUL を含むバッファ容量。</param>
 /// <returns>
-/// 終端の NUL を除いて格納したバイト数。情報がない場合や引数が不正な場合はゼロ。
+/// 終端の NUL を除いて格納した文字単位の数。情報がない場合や引数が不正な場合はゼロ。
 /// </returns>
-extern "C" int WINAPI GetPluginInfo(int index, LPSTR buffer, int capacity)
+template<typename Char>
+static int PluginInfo(int index, Char* buffer, int capacity)
 {
     if (!buffer || capacity <= 0 || index < 0) return 0;
-    if (index == 0) return CopyInfo("00AM", buffer, capacity);
     try {
-        if (index == 1) return CopyInfo(VersionText(L" "), buffer, capacity);
-        if (!HaveRegistration()) return 0;
-        AcquireSRWLockShared(&registrationLock);
-        const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> lock(&registrationLock, ReleaseSRWLockShared);
-        const size_t extension = static_cast<size_t>((index - 2) / 2);
-        if (extension >= registeredExtensions.size()) return 0;
-        if (index % 2) return CopyInfo(LoadSpiString(moduleHandle, IDS_AXTXT_TEXT_DOCUMENT), buffer, capacity);
-        const std::wstring& suffix = registeredExtensions[extension];
-        const std::string pattern = "*." + std::string(suffix.begin(), suffix.end());
-        return CopyInfo(pattern.c_str(), buffer, capacity);
+        if (index == 0) return CopyInfo(L"00AM", buffer, capacity);
+        if (index == 1) return CopyInfo(VersionText(L" ").c_str(), buffer, capacity);
+        if (!HavePluginSettings()) return 0;
+        AcquireSRWLockShared(&pluginSettingsLock);
+        const std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> lock(&pluginSettingsLock, ReleaseSRWLockShared);
+        size_t extension = static_cast<size_t>((index - 2) / 2);
+        const std::vector<std::wstring>* groups[] = {
+            &pluginSettings.plainTextExtensions, &pluginSettings.markdownExtensions, &pluginSettings.htmlExtensions
+        };
+        for (const auto* group : groups) {
+            if (extension >= group->size()) {
+                extension -= group->size();
+                continue;
+            }
+            if (index % 2)
+                return CopyInfo(LoadSpiString(moduleHandle, IDS_AXTXT_TEXT_DOCUMENT).c_str(), buffer, capacity);
+            const std::wstring pattern = L"*." + (*group)[extension];
+            return CopyInfo(pattern.c_str(), buffer, capacity);
+        }
+        return 0;
     } catch (...) {
         return 0;
     }
 }
 
 /// <summary>
+/// Susie のプラグイン情報を ANSI で返す。
+/// </summary>
+extern "C" int WINAPI GetPluginInfo(int index, LPSTR buffer, int capacity)
+{
+    return PluginInfo(index, buffer, capacity);
+}
+
+/// <summary>
+/// Susie のプラグイン情報を UTF-16 で返す。
+/// </summary>
+extern "C" int WINAPI GetPluginInfoW(int index, LPWSTR buffer, int capacity)
+{
+    return PluginInfo(index, buffer, capacity);
+}
+
+/// <summary>
 /// ホストが対応形式を調べるときは、本文を読み込まずに拡張子だけで判定する。
 /// </summary>
-/// <param name="filename">判定するファイルの NUL 終端 ANSI パス。</param>
+/// <param name="filename">判定するファイルの NUL 終端パス。</param>
 /// <returns>
 /// 拡張子が登録済みなら 1、それ以外はゼロ。
 /// </returns>
 /// <remarks>
 /// Susie が渡す第2引数は使用しない。
 /// </remarks>
-extern "C" int WINAPI IsSupported(LPCSTR filename, DWORD)
+template<typename Char>
+static int SupportsPath(const Char* filename)
 {
     try {
-        return HaveRegistration() && IsRegisteredPath(AnsiPath(filename)) ? 1 : 0;
+        return HavePluginSettings() && RegisteredFormat(HostPath(filename)) != DocumentFormat::Unsupported ? 1 : 0;
     } catch (...) {
         return 0;
     }
 }
 
 /// <summary>
-/// ホストからのディスク書庫の要求を検証し、ページ一覧を返す。
+/// ANSI のファイル名で対応拡張子を判定する。
 /// </summary>
-/// <param name="source">元ファイルの NUL 終端 ANSI パス。</param>
-/// <param name="offset">ファイルの読み込み開始位置。ゼロを指定する。</param>
-/// <param name="flags">Susie のフラグ。ディスク入力を指定する。</param>
+extern "C" int WINAPI IsSupported(LPCSTR filename, const void*)
+{
+    return SupportsPath(filename);
+}
+
+/// <summary>
+/// UTF-16 のファイル名で対応拡張子を判定する。
+/// </summary>
+extern "C" int WINAPI IsSupportedW(LPCWSTR filename, const void*)
+{
+    return SupportsPath(filename);
+}
+
+/// <summary>
+/// ホストからの書庫の要求を検証し、ページ一覧を返す。
+/// </summary>
+/// <param name="source">元ファイルのパスまたはメモリー入力のポインター。</param>
+/// <param name="offset">ディスク入力ではゼロ。メモリー入力ではバイト数。</param>
+/// <param name="flags">Susie のフラグ。ディスク入力またはメモリー入力を指定する。</param>
 /// <param name="result">書庫一覧を格納した移動可能メモリのハンドルを受け取る。</param>
 /// <returns>
 /// 成功時は Success、未対応の入力形式や読み込み失敗などの場合は対応する Susie エラーコード。
 /// </returns>
-extern "C" int WINAPI GetArchiveInfo(LPCSTR source, long offset, UINT flags, HLOCAL* result)
+template<typename Char>
+static int ReadArchiveInfo(const Char* source, LONG_PTR offset, UINT flags, HLOCAL* result)
 {
     if (!result) return Unsupported;
     *result = NULL;
-    if ((flags & 7) != 0 || offset != 0) return Unsupported;
+    const UINT input = flags & 7;
+    if (input > 1 || (input == 0 && offset != 0)) return Unsupported;
     try {
-        return ArchiveInfo(source, result);
+        return ArchiveInfo(source, offset, input == 1, result);
     } catch (const std::bad_alloc&) {
         return OutOfMemory;
     } catch (...) {
@@ -614,21 +890,38 @@ extern "C" int WINAPI GetArchiveInfo(LPCSTR source, long offset, UINT flags, HLO
 }
 
 /// <summary>
-/// ディスク上の文書に対応する仮想 BMP のメタデータを、その名前から取得する。
+/// 書庫を開き、ANSI の項目一覧を返す。
 /// </summary>
-/// <param name="source">元ファイルの NUL 終端 ANSI パス。</param>
-/// <param name="offset">ファイルの読み込み開始位置。ゼロを指定する。</param>
+extern "C" int WINAPI GetArchiveInfo(LPCSTR source, LONG_PTR offset, UINT flags, HLOCAL* result)
+{
+    return ReadArchiveInfo(source, offset, flags, result);
+}
+
+/// <summary>
+/// 書庫を開き、UTF-16 の項目一覧を返す。
+/// </summary>
+extern "C" int WINAPI GetArchiveInfoW(LPCWSTR source, LONG_PTR offset, UINT flags, HLOCAL* result)
+{
+    return ReadArchiveInfo(source, offset, flags, result);
+}
+
+/// <summary>
+/// 文書に対応する仮想 BMP のメタデータを、その名前から取得する。
+/// </summary>
+/// <param name="source">元ファイルのパスまたはメモリー入力のポインター。</param>
+/// <param name="offset">ディスク入力ではゼロまたはページ番号。メモリー入力ではバイト数。</param>
 /// <param name="filename">仮想 BMP の項目名。</param>
 /// <param name="flags">Susie の入力形式と照合方法を指定するフラグ。</param>
 /// <param name="info">項目情報の格納先。</param>
 /// <returns>
 /// 成功時は Success、失敗時は対応する Susie エラーコード。
 /// </returns>
-extern "C" int WINAPI GetFileInfo(LPCSTR source, long offset, LPCSTR filename, UINT flags, FileInfo* info)
+template<typename Char>
+static int ReadFileInfo(const Char* source, LONG_PTR offset, const Char* filename, UINT flags, ArchiveEntry<Char>* info)
 {
-    if ((flags & 7) != 0 || offset != 0 || !filename || !info) return Unsupported;
+    if ((flags & 7) > 1 || !filename || !info) return Unsupported;
     try {
-        return LookupFile(source, filename, flags, info);
+        return LookupFile(source, offset, filename, flags, info);
     } catch (const std::bad_alloc&) {
         return OutOfMemory;
     } catch (...) {
@@ -637,30 +930,77 @@ extern "C" int WINAPI GetFileInfo(LPCSTR source, long offset, LPCSTR filename, U
 }
 
 /// <summary>
-/// ディスクから読み込み、メモリに画像を返す Susie の要求を処理する。C++ の例外はホストに渡さない。
+/// ANSI の項目名でページを照合し、ANSI の項目情報を返す。
 /// </summary>
-/// <param name="source">元ファイルの NUL 終端 ANSI パス。</param>
-/// <param name="position">1 始まりのページ番号。</param>
-/// <param name="destination">BMP を格納した移動可能メモリのハンドルを受け取るアドレス。</param>
-/// <param name="flags">Susie のフラグ。ディスク入力とメモリ出力を指定する。</param>
+extern "C" int WINAPI GetFileInfo(LPCSTR source, LONG_PTR offset, LPCSTR filename, UINT flags, FileInfo* info)
+{
+#ifndef _WIN64
+    if ((flags & 7) == 0 && offset != 0) return Unsupported;
+#endif
+    return ReadFileInfo(source, offset, filename, flags, info);
+}
+
+/// <summary>
+/// UTF-16 の項目名でページを照合し、UTF-16 の項目情報を返す。
+/// </summary>
+extern "C" int WINAPI GetFileInfoW(LPCWSTR source, LONG_PTR offset, LPCWSTR filename, UINT flags, FileInfoW* info)
+{
+    return ReadFileInfo(source, offset, filename, flags, info);
+}
+
+/// <summary>
+/// Susie の入力形式と出力形式を検証してからページを展開する。
+/// </summary>
+/// <param name="source">元ファイルのパスまたはメモリー入力のポインター。</param>
+/// <param name="position">ディスク入力ではページ番号。メモリー入力では渡された範囲のバイト数。</param>
+/// <param name="destination">メモリーハンドルの格納先、または出力先の NUL 終端ディレクトリ名。</param>
+/// <param name="flags">Susie のフラグ。入力形式と出力形式を指定する。</param>
 /// <param name="progress">進捗コールバック。不要な場合は NULL。</param>
 /// <param name="data">進捗コールバックに渡すホストの値。</param>
 /// <returns>
 /// 成功時は Success、中断時は Cancelled、失敗時は対応する Susie エラーコード。
 /// </returns>
-extern "C" int WINAPI GetFile(LPCSTR source, long position, LPSTR destination,
-                              UINT flags, ProgressCallback progress, long data)
+template<typename Char>
+static int GetPage(const Char* source, LONG_PTR position, Char* destination, UINT flags,
+                   ProgressCallback progress, LONG_PTR data)
 {
-    if ((flags & 0x0707) != 0x0100 || !destination) return Unsupported;
-    HLOCAL* output = reinterpret_cast<HLOCAL*>(destination);
-    *output = NULL;
+    const UINT mode = flags & 0x0707;
+    const UINT input = mode & 7;
+    const UINT output = mode & 0x0700;
+    if (!destination || input > 1 ||
+        (output != 0 && output != 0x0100 && mode != 0x0700)) return Unsupported;
     try {
-        return ExtractPage(source, position, output, progress, data);
+        if (mode == 0x0700) {
+            if (!HavePluginSettings()) return OutOfMemory;
+            AcquireSRWLockShared(&pluginSettingsLock);
+            const bool strict = pluginSettings.strictGetFileDestination;
+            ReleaseSRWLockShared(&pluginSettingsLock);
+            if (strict) return Unsupported;
+        }
+        return ExtractPage(source, position, input == 1, destination, output != 0, progress, data);
     } catch (const std::bad_alloc&) {
         return OutOfMemory;
     } catch (...) {
         return InternalError;
     }
+}
+
+/// <summary>
+/// ANSI の API でページをメモリーまたはディスクに展開する。
+/// </summary>
+extern "C" int WINAPI GetFile(LPCSTR source, LONG_PTR position, LPSTR destination,
+                              UINT flags, ProgressCallback progress, LONG_PTR data)
+{
+    return GetPage(source, position, destination, flags, progress, data);
+}
+
+/// <summary>
+/// Unicode の API でページをメモリーまたはディスクに展開する。
+/// </summary>
+extern "C" int WINAPI GetFileW(LPCWSTR source, LONG_PTR position, LPWSTR destination,
+                               UINT flags, ProgressCallback progress, LONG_PTR data)
+{
+    return GetPage(source, position, destination, flags, progress, data);
 }
 
 /// <summary>

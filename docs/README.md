@@ -1,8 +1,8 @@
 # AXTXT の仕様
 
-AXTXT は、テキストファイルをページごとの BMP が入った書庫として開く Susie 書庫プラグインです。Windows 10 以降で x86 の Susie 書庫プラグインを読み込めるアプリで使えます。ビルドには Visual Studio 2013 のツールセットを使います。描画には DirectWrite、Direct2D、WIC を使います。
+AXTXT は、テキストファイルをページごとの BMP が入った書庫として開く Susie 書庫プラグインです。Windows 10 以降で、x86（`.spi`）または x64（`.sph`）の Susie 書庫プラグインに対応するアプリで使えます。ビルドには Visual Studio 2026 の C++ ビルドツールを使います。描画には DirectWrite、Direct2D、WIC を使います。
 
-プレーンテキストに加え、Markdown（`.md`）をページ画像として表示できます。既存の INI を引き継ぐ場合は `[Plugin]` の `Extensions` に `md` を追加してください。
+プレーンテキストに加え、Markdown（`.md`）と [HTML](html.md) をページ画像として表示できます。対応拡張子は [形式ごとのプラグイン設定](configuration.md#plugin-セクション)で指定できます。
 
 プレーンテキストでは書字方向と折り返し方式を指定でき、横書きと縦書きの両方で青空文庫形式のルビを表示できます。縦書きでは独立した半角数字2桁を自動で縦中横にできます。 [ページ分割と縦中横](pagination.md)・[青空文庫形式のルビ](rendering.md#青空文庫形式のルビ)
 
@@ -17,5 +17,5 @@ Markdown の表、タスクリスト、取り消し線、自動リンク、脚�
 | Markdown の対応書式と表示 | [Markdown](markdown.md) |
 | フォント、カラー絵文字、文字色と描画パラメーター | [文字の描画](rendering.md) |
 | ページ番号の位置、書式、文字サイズ | [ページ番号](page-numbering.md) |
-| VS2013 x86 でのビルドとテスト | [ビルドとテスト](build-and-test.md) |
+| x86・x64 のビルド、テスト、配布 ZIP | [ビルドとテスト](build-and-test.md) |
 | Git、VS Code、ソースコメント | [開発環境](development.md) |

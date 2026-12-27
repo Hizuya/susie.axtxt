@@ -1,0 +1,5 @@
+.imported { background: #dbeedf; }
+.image {
+  background: #f4eee0 url(../../../32-html-images/assets/calibration.png) no-repeat right center;
+  background-size: 48px 24px;
+}

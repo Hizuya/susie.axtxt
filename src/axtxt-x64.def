@@ -1,0 +1,12 @@
+EXPORTS
+    GetPluginInfo
+    IsSupported
+    GetArchiveInfo
+    GetFileInfo
+    GetFile
+    ConfigurationDlg
+    GetPluginInfoW
+    IsSupportedW
+    GetArchiveInfoW
+    GetFileInfoW
+    GetFileW

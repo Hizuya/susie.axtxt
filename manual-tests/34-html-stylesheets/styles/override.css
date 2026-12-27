@@ -1,0 +1,5 @@
+@media print {
+  .last { background-color: #dbeedf; }
+  .specific { background-color: #f4c4a4; }
+  .inline { background-color: #f4c4a4; }
+}
